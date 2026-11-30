@@ -1,6 +1,7 @@
 ---
 name: file-analysis
 description: 上传文件与文档分析技能。解析用户上传的文档（PDF/Word .docx/TXT/MD/JSON）并提供分段阅读与轻量关键词检索；若用户上传的是 CSV/Excel 表格，则引导直接复用其 artifact_ref 进行查数、画图与归因分析。当消息中带有『已上传附件』或用户要求分析上传文件时使用。
+version: "1.0.0"
 ---
 # 上传文件与文档分析技能（SOP）
 

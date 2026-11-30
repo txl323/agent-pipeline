@@ -371,6 +371,32 @@
                 padding: 3px 10px; font-size: 11.5px; cursor: pointer; color: var(--text-sub); transition: all .15s; }
   .upload-btn:hover { border-color: var(--primary); color: var(--primary); }
 
+
+  /* 语义层设置弹窗 */
+  #semanticModal { display:none; position:fixed; inset:0; z-index:9000; background:rgba(15,23,42,.45); align-items:center; justify-content:center; padding:16px; }
+  #semanticModal.open { display:flex; }
+  .sem-dialog { width:min(640px, 100%); max-height:84vh; display:flex; flex-direction:column; background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:14px; box-shadow:0 16px 40px rgba(0,0,0,.22); overflow:hidden; }
+  .sem-head { display:flex; align-items:center; justify-content:space-between; padding:14px 18px; border-bottom:1px solid var(--border); }
+  .sem-head h3 { font-size:15px; font-weight:600; margin:0; }
+  .sem-close { border:none; background:transparent; color:var(--text-sub); font-size:18px; cursor:pointer; padding:2px 6px; border-radius:6px; }
+  .sem-close:hover { background:var(--hover-bg); }
+  .sem-body { padding:16px 18px; overflow-y:auto; display:flex; flex-direction:column; gap:14px; font-size:13px; }
+  .sem-meta-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:10px; }
+  .sem-meta-card { padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--code-bg); }
+  .sem-meta-lbl { font-size:11px; color:var(--text-dim); margin-bottom:4px; }
+  .sem-meta-val { font-size:13px; font-weight:600; color:var(--text); word-break:break-all; }
+  .sem-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+  .sem-btn { padding:7px 14px; border:none; border-radius:8px; background:var(--primary); color:#fff; font-size:13px; font-weight:500; cursor:pointer; }
+  .sem-btn:hover { background:var(--primary-hover); }
+  .sem-btn:disabled { opacity:.6; cursor:not-allowed; }
+  .sem-msg { font-size:12px; color:var(--text-sub); }
+  .sem-sec-title { font-size:12px; font-weight:600; color:var(--text-sub); margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; }
+  .sem-list { border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+  .sem-item { padding:10px 12px; border-bottom:1px solid var(--border); font-size:12px; line-height:1.5; }
+  .sem-item:last-child { border-bottom:none; }
+  .sem-empty { padding:12px; text-align:center; color:var(--text-dim); font-size:12px; }
+  .sem-pill { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; background:var(--hover-bg); color:var(--text-sub); margin-right:4px; }
+
 </style>
 </head>
 <body>
@@ -383,6 +409,33 @@
     <div id="loginErr" style="color:#d33;font-size:12px;margin-top:10px;min-height:16px;"></div>
   </div>
 </div>
+<div id="semanticModal" role="dialog" aria-modal="true" aria-labelledby="semModalTitle">
+  <div class="sem-dialog">
+    <div class="sem-head">
+      <h3 id="semModalTitle">语义层状态与库表变更检测</h3>
+      <button id="semanticCloseBtn" class="sem-close" title="关闭">✕</button>
+    </div>
+    <div class="sem-body">
+      <div class="sem-meta-grid">
+        <div class="sem-meta-card"><div class="sem-meta-lbl">当前语义层版本</div><div class="sem-meta-val" id="semVerVal">-</div></div>
+        <div class="sem-meta-card"><div class="sem-meta-lbl">库表检测模式</div><div class="sem-meta-val" id="semModeVal">-</div></div>
+        <div class="sem-meta-card"><div class="sem-meta-lbl">结构快照更新时间</div><div class="sem-meta-val" id="semSnapVal">-</div></div>
+      </div>
+      <div class="sem-actions">
+        <button id="semSyncBtn" class="sem-btn">立即检测库表变更</button>
+        <span id="semSyncMsg" class="sem-msg"></span>
+      </div>
+      <div>
+        <div class="sem-sec-title"><span>待审核提案（仅检测生成，需服务端 --apply 确认合入）</span><span id="semPropCount">0</span></div>
+        <div class="sem-list" id="semPropList"><div class="sem-empty">加载中...</div></div>
+      </div>
+      <div>
+        <div class="sem-sec-title"><span>最近更新审计记录（audit.log）</span></div>
+        <div class="sem-list" id="semAuditList"><div class="sem-empty">加载中...</div></div>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="sidebar">
   <div class="brand">Agent Pipeline</div>
   <button id="newchat">＋ 新建对话</button>
@@ -392,7 +445,7 @@
 <div id="main">
   <header>
     <span class="title" id="convTitle">新对话</span>
-    <div class="hright"><span id="status">就绪</span><button id="canvasToggleBtn" class="mode-btn" style="font-size:12px;padding:3px 10px;display:none;" title="展开或收起右侧画布">画布</button><button id="roToggle" class="mode-btn" style="font-size:12px;padding:3px 10px;" title="开启后本会话只读查询不再逐次确认，直接放行（守门规则不变）">只读免确认：关</button><button id="themeToggle" title="切换深色/浅色主题">🌙</button></div>
+    <div class="hright"><span id="status">就绪</span><button id="canvasToggleBtn" class="mode-btn" style="font-size:12px;padding:3px 10px;display:none;" title="展开或收起右侧画布">画布</button><button id="semanticBtn" class="mode-btn" style="font-size:12px;padding:3px 10px;position:relative;" title="查看语义层版本、更新记录与检测库表变更">语义层 <span id="semanticVerBadge"></span><span id="semanticDot" style="display:none;width:7px;height:7px;border-radius:50%;background:#ef4444;position:absolute;top:-2px;right:-2px;"></span></button><button id="roToggle" class="mode-btn" style="font-size:12px;padding:3px 10px;" title="开启后本会话只读查询不再逐次确认，直接放行（守门规则不变）">只读免确认：关</button><button id="themeToggle" title="切换深色/浅色主题">🌙</button></div>
   </header>
   <div id="workspace">
     <div id="chatPane">
@@ -846,7 +899,9 @@ function appendChartBox(turn, payload) {
 function appendMsgEl(m) {
   const c = activeConv();
   if (m.kind === 'user') {
-    const turn = lastTurn();
+    const turn = document.createElement('div');
+    turn.className = 'turn';
+    chat.appendChild(turn);
     const d = document.createElement('div');
     d.className = 'msg-user';
     const b = document.createElement('div');
@@ -1347,7 +1402,7 @@ function ensureTimeline() {
 
   curTimeline = {
     box, body, statusSpan, timerSpan, t0, timerId,
-    stepCount: 0, activeThoughtEl: null, activeStepEl: null,
+    stepCount: 0, activeThoughtEl: null, pendingSteps: [],
     appendThought(text) {
       if (!this.activeThoughtEl) {
         const el = document.createElement('div');
@@ -1359,7 +1414,7 @@ function ensureTimeline() {
       this.statusSpan.textContent = '深度思考中…';
       this.body.scrollTop = this.body.scrollHeight;
     },
-    startStep(label, argsObj) {
+    startStep(label, argsObj, toolName) {
       this.activeThoughtEl = null;
       this.stepCount += 1;
       const item = document.createElement('div');
@@ -1387,13 +1442,15 @@ function ensureTimeline() {
         item.appendChild(btn); item.appendChild(pre);
       }
       this.body.appendChild(item);
-      this.activeStepEl = { item, dur, sum, t0: Date.now() };
+      this.pendingSteps.push({ tool: toolName || '', item, dur, sum, t0: Date.now() });
       this.statusSpan.textContent = label || '执行中…';
       this.body.scrollTop = this.body.scrollHeight;
     },
-    finishStep(ok, summary, elapsedMs) {
-      if (!this.activeStepEl) return;
-      const s = this.activeStepEl;
+    finishStep(ok, summary, elapsedMs, toolName) {
+      if (!this.pendingSteps.length) return;
+      let idx = toolName ? this.pendingSteps.findIndex(x => x.tool === toolName) : 0;
+      if (idx < 0) idx = 0;
+      const s = this.pendingSteps.splice(idx, 1)[0];
       s.item.classList.remove('running');
       s.item.classList.add(ok === false ? 'fail' : 'ok');
       const ms = (elapsedMs !== undefined && elapsedMs !== null) ? elapsedMs : (Date.now() - s.t0);
@@ -1402,7 +1459,6 @@ function ensureTimeline() {
         s.sum.textContent = (ok === false ? '✗ ' : '✓ ') + summary;
         if (ok === false) s.sum.classList.add('fail');
       }
-      this.activeStepEl = null;
       this.body.scrollTop = this.body.scrollHeight;
     },
     finishAll() {
@@ -1529,16 +1585,16 @@ async function send() {
           statusEl.textContent = '深度思考中…';
         } else if (eventName === 'tool_start') {
           if (curAI) { curAI.m.text = ''; renderMarkdown(curAI.el, ''); }
-          ensureTimeline().startStep(payload.label || ('执行工具：' + payload.tool), payload.args);
+          ensureTimeline().startStep(payload.label || ('执行工具：' + payload.tool), payload.args, payload.tool);
           statusEl.textContent = payload.label || ('执行工具: ' + payload.tool);
         } else if (eventName === 'tool_end') {
           const sum = payload.summary || (payload.preview || '').slice(0, 100);
-          ensureTimeline().finishStep(payload.ok !== false, sum, payload.elapsed_ms);
+          ensureTimeline().finishStep(payload.ok !== false, sum, payload.elapsed_ms, payload.tool);
         } else if (eventName === 'verify_start') {
-          ensureTimeline().startStep(payload.label || '核验数据充分性', null);
+          ensureTimeline().startStep(payload.label || '核验数据充分性', null, '__verify__');
           statusEl.textContent = '核验数据中…';
         } else if (eventName === 'verify_end') {
-          ensureTimeline().finishStep(payload.ok !== false, payload.summary || '核验完成', payload.elapsed_ms);
+          ensureTimeline().finishStep(payload.ok !== false, payload.summary || '核验完成', payload.elapsed_ms, '__verify__');
         } else if (eventName === 'confirm_request') {
           const turn = lastTurn();
           const box = document.createElement('div');
@@ -1986,6 +2042,111 @@ renderChat = async function() {
   _origRenderChat();
 };
 
+
+function _escSem(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+  });
+}
+
+function _renderSemanticStatus(st) {
+  if (!st) return;
+  var ver = st.version || '1.0.0';
+  var badge = document.getElementById('semanticVerBadge');
+  var dot = document.getElementById('semanticDot');
+  if (badge) badge.textContent = 'v' + ver;
+  if (dot) dot.style.display = (st.pending_count || 0) > 0 ? 'inline-block' : 'none';
+  var verEl = document.getElementById('semVerVal');
+  var modeEl = document.getElementById('semModeVal');
+  var snapEl = document.getElementById('semSnapVal');
+  if (verEl) verEl.textContent = 'v' + ver;
+  if (modeEl) modeEl.textContent = st.sync_mode === 'api' ? 'API 元数据接口' : 'DB 只读连接 (information_schema)';
+  if (snapEl) snapEl.textContent = st.snapshot_updated_at ? st.snapshot_updated_at.replace('T', ' ') : '尚未建立快照';
+
+  var propCount = document.getElementById('semPropCount');
+  var propList = document.getElementById('semPropList');
+  var props = Array.isArray(st.pending_proposals) ? st.pending_proposals : [];
+  if (propCount) propCount.textContent = props.length + ' 份';
+  if (propList) {
+    if (!props.length) {
+      propList.innerHTML = '<div class="sem-empty">暂无待审提案</div>';
+    } else {
+      propList.innerHTML = props.map(function (p) {
+        var sm = p.summary || {};
+        var pills = [
+          '新增表 ' + (sm.new_tables || 0),
+          '新增列 ' + (sm.new_columns || 0),
+          '删除列 ' + (sm.dropped_columns || 0),
+          '类型变更 ' + (sm.type_changes || 0),
+        ].map(function (t) { return '<span class="sem-pill">' + _escSem(t) + '</span>'; }).join('');
+        var cands = (p.candidates || []).slice(0, 6).map(_escSem).join('、');
+        return '<div class="sem-item"><div><b>' + _escSem(p.filename) + '</b> <span style="color:var(--text-dim);">' + _escSem((p.generated_at || '').replace('T', ' ').slice(0, 19)) + '</span></div>' +
+          '<div style="margin-top:4px;">' + pills + '</div>' +
+          (cands ? '<div style="margin-top:4px;color:var(--text-sub);">候选字段：' + cands + '</div>' : '') + '</div>';
+      }).join('');
+    }
+  }
+
+  var auditList = document.getElementById('semAuditList');
+  var logs = Array.isArray(st.audit_log) ? st.audit_log : [];
+  if (auditList) {
+    if (!logs.length) {
+      auditList.innerHTML = '<div class="sem-empty">暂无历史变更记录</div>';
+    } else {
+      auditList.innerHTML = logs.map(function (it) {
+        return '<div class="sem-item"><span style="color:var(--text-dim);margin-right:8px;">' + _escSem((it.timestamp || '').replace('T', ' ').slice(0, 19)) + '</span><span>' + _escSem(it.detail) + '</span></div>';
+      }).join('');
+    }
+  }
+}
+
+function loadSemanticStatus() {
+  return authFetch('api/semantic/status').then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (st) {
+    if (st) _renderSemanticStatus(st);
+    return st;
+  }).catch(function () { return null; });
+}
+
+(function bindSemanticModal() {
+  var btn = document.getElementById('semanticBtn');
+  var modal = document.getElementById('semanticModal');
+  var closeBtn = document.getElementById('semanticCloseBtn');
+  var syncBtn = document.getElementById('semSyncBtn');
+  var syncMsg = document.getElementById('semSyncMsg');
+  if (btn && modal) {
+    btn.addEventListener('click', function () {
+      modal.classList.add('open');
+      if (syncMsg) syncMsg.textContent = '';
+      loadSemanticStatus();
+    });
+  }
+  if (closeBtn && modal) {
+    closeBtn.addEventListener('click', function () { modal.classList.remove('open'); });
+    modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.remove('open'); });
+  }
+  if (syncBtn) {
+    syncBtn.addEventListener('click', function () {
+      syncBtn.disabled = true;
+      if (syncMsg) syncMsg.textContent = '正在通过 API 检测库表变更...';
+      authFetch('api/semantic/sync', { method: 'POST' }).then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+      }).then(function (res) {
+        var d = res.d || {};
+        if (d.semantic_status) _renderSemanticStatus(d.semantic_status);
+        if (syncMsg) {
+          syncMsg.textContent = d.ok ? (d.message || '检测完成') : ('检测失败：' + (d.error || d.detail || '未知错误'));
+        }
+      }).catch(function (err) {
+        if (syncMsg) syncMsg.textContent = '请求失败：' + (err && err.message ? err.message : err);
+      }).finally(function () {
+        syncBtn.disabled = false;
+      });
+    });
+  }
+})();
+
 // ---------- 初始化 ----------
 function startApp() {
   if (startApp._done) return;
@@ -1998,6 +2159,7 @@ function startApp() {
       if (!c || !c.messages.length) renderChat();
     }
   }).catch(() => {});
+  loadSemanticStatus();
   restoreFromServer();
 }
 applyTheme((function () { try { return localStorage.getItem('ap_theme') || 'light'; } catch (e) { return 'light'; } })());

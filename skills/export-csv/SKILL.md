@@ -1,6 +1,7 @@
 ---
 name: export-csv
 description: 数据导出技能。优先复用已有 artifact_ref 零重查导出 CSV（也支持 plan_json/SELECT），返回可下载链接。仅当用户明确要求导出/下载/保存文件时加载；仅查看数据或排名时禁止触发。
+version: "1.0.0"
 ---
 # 数据导出技能
 

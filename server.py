@@ -527,6 +527,32 @@ def get_semantic_labels() -> dict:
     return {"version": nlsql.semantic_version(), "labels": nlsql.semantic_labels(), "starters": nlsql.semantic_starters()}
 
 
+@app.get("/api/semantic/status", dependencies=[Depends(_require_auth)])
+def get_semantic_status() -> dict:
+    """代理调用 datasvc 获取语义层版本、同步模式、待审提案与审计记录（绝不直连业务库）。"""
+    import httpx
+    durl = os.environ.get("DATASVC_URL", "http://127.0.0.1:8005")
+    try:
+        r = httpx.get(f"{durl}/q/semantic/status", timeout=8.0)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"获取语义层状态失败: {e}")
+
+
+@app.post("/api/semantic/sync", dependencies=[Depends(_require_auth)])
+def trigger_semantic_sync() -> dict:
+    """代理调用 datasvc 触发一次只读库表变更检测（绝不直连业务库）。"""
+    import httpx
+    durl = os.environ.get("DATASVC_URL", "http://127.0.0.1:8005")
+    try:
+        r = httpx.post(f"{durl}/q/semantic/sync", timeout=30.0)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"触发库表检测失败: {e}")
+
+
 @app.get("/api/conversations", dependencies=[Depends(_require_auth)])
 def list_conversations() -> dict:
     items = []

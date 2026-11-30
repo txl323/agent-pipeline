@@ -40,7 +40,7 @@ def _install_stubs() -> None:
         m = types.ModuleType(mod_name)
         if mod_name == "langchain_core.messages":
             for cls in ("AIMessage", "HumanMessage", "SystemMessage", "ToolMessage"):
-                setattr(m, cls, type(cls, (), {"__init__": lambda self, content="", **kw: setattr(self, "content", content)}))
+                setattr(m, cls, type(cls, (), {"__init__": lambda self, content="", tool_call_id="", **kw: (setattr(self, "content", content), setattr(self, "tool_call_id", tool_call_id))[-1]}))
         elif mod_name == "langchain_openai":
             m.ChatOpenAI = type("ChatOpenAI", (), {})
         elif mod_name == "langgraph.graph":
@@ -560,6 +560,91 @@ def test_trend_correlation_mix_and_chart_format():
     spec = {"mark": "bar", "encoding": {"x": {"field": "channel", "type": "nominal"}, "y": {"field": "value", "type": "quantitative"}}}
     out = vega_spec.validate_inject(spec, ctx["artifact_results"]["cur"])
     assert out["encoding"]["y"]["axis"]["format"] == ",.2~f"
+
+
+
+def test_agent_context_budget_trimming():
+    sys_m = agent_lg.SystemMessage(content="SYSTEM_PROMPT")
+    hum_m = agent_lg.HumanMessage(content="分析华东各物料")
+    old_skill = agent_lg.ToolMessage(content="（技能 data-query 的 SKILL.md 已加载。请按以下用法调用该技能的底层工具：）\n" + ("X" * 1200), tool_call_id="c1")
+    old_res = agent_lg.ToolMessage(content="Y" * 1000, tool_call_id="c2")
+    recent = [agent_lg.HumanMessage(content=f"recent_{i}") for i in range(4)]
+    msgs = [sys_m, hum_m, old_skill, old_res] + recent
+    trimmed = agent_lg._trim_agent_messages(msgs, keep_tail=4, max_chars=500)
+    assert trimmed[0] is sys_m and trimmed[1] is hum_m
+    assert "已折叠" in trimmed[2].content and len(trimmed[2].content) < 400
+    assert "已折叠" in trimmed[3].content and len(trimmed[3].content) < 450
+    assert trimmed[-4:] == recent
+
+
+
+def test_web_search_ssrf_and_skill_versions():
+    # 1. All 6 skills declare explicit version (no vunknown)
+    skills = skill_runtime.load_skills()
+    for name, sk in skills.items():
+        assert sk.version and sk.version != "unknown", f"{name} missing version"
+
+    # 2. _is_forbidden_ip allows Teredo/public IPv6 (e.g. 2001::1) while blocking ::1, ULA fc00::/7, and RFC1918
+    assert not ws_mod._is_forbidden_ip("2001::1")
+    assert ws_mod._is_forbidden_ip("::1")
+    assert ws_mod._is_forbidden_ip("fc00::1")
+    assert ws_mod._is_forbidden_ip("fe80::1")
+    assert ws_mod._is_forbidden_ip("127.0.0.1")
+    assert ws_mod._is_forbidden_ip("10.0.0.5")
+    assert ws_mod._is_forbidden_ip("169.254.169.254")
+
+    # 3. Bot-block / CAPTCHA detector
+    assert ws_mod._is_bot_blocked("Trip.com-Verification To continue, please complete the verification test below.")
+    assert not ws_mod._is_bot_blocked("宜宾五粮液机场飞往昆明长水国际机场每日有多班直飞航班。")
+
+
+
+def test_semantic_sync_api_mode_and_status():
+    import sync_semantic
+    from unittest.mock import patch, MagicMock
+
+    # 1. API mode metadata scan parses enterprise JSON formats without touching DB
+    os.environ["SCHEMA_SYNC_MODE"] = "api"
+    os.environ["METADATA_API_URL"] = "https://meta.internal.example/api/v1/schemas"
+    os.environ["METADATA_API_TOKEN"] = "test-token"
+    try:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.return_value = None
+        mock_resp.json.return_value = {
+            "tables": [
+                {
+                    "database": "sap_mock",
+                    "table": "sap_sales_orders",
+                    "approx_rows": 1200,
+                    "columns": [
+                        {"name": "order_id", "type": "varchar(32)", "comment": "订单号"},
+                        {"name": "amount", "type": "decimal(12,2)", "comment": "金额"},
+                    ],
+                }
+            ]
+        }
+        with patch.object(sync_semantic.requests, "get", return_value=mock_resp) as mget:
+            res = sync_semantic.scan_all(["sap_mock"])
+            assert mget.called
+            assert "sap_mock.sap_sales_orders" in res
+            assert res["sap_mock.sap_sales_orders"]["columns"]["amount"]["type"] == "decimal(12,2)"
+        assert "API 元数据模式" in sync_semantic.sample_values("sap_mock", "sap_sales_orders", "order_id", "varchar(32)")
+        st = sync_semantic.get_semantic_status()
+        assert st["sync_mode"] == "api" and st["api_configured"] is True and st["version"]
+    finally:
+        os.environ.pop("SCHEMA_SYNC_MODE", None)
+        os.environ.pop("METADATA_API_URL", None)
+        os.environ.pop("METADATA_API_TOKEN", None)
+
+    # 2. Verify datasvc & server expose semantic status/sync endpoints
+    datasvc_txt = (ROOT / "datasvc.py").read_text(encoding="utf-8")
+    server_txt = (ROOT / "server.py").read_text(encoding="utf-8")
+    html_txt = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    assert '@app.get("/q/semantic/status")' in datasvc_txt
+    assert '@app.post("/q/semantic/sync")' in datasvc_txt
+    assert '@app.get("/api/semantic/status"' in server_txt
+    assert '@app.post("/api/semantic/sync"' in server_txt
+    assert 'id="semanticBtn"' in html_txt and 'id="semanticModal"' in html_txt
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

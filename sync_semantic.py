@@ -57,8 +57,103 @@ def scan_database(db: str) -> dict:
     return out
 
 
+def _sync_mode() -> str:
+    mode = os.environ.get("SCHEMA_SYNC_MODE", "db").strip().lower()
+    return mode if mode in ("db", "api") else "db"
+
+
+def _scan_via_api(dbs: list) -> dict:
+    """企业元数据 HTTP API 模式：不直连业务库，调用 METADATA_API_URL 获取库表字段定义。"""
+    url = os.environ.get("METADATA_API_URL", "").strip()
+    if not url:
+        raise RuntimeError("SCHEMA_SYNC_MODE=api 但未配置 METADATA_API_URL")
+    token = os.environ.get("METADATA_API_TOKEN", "").strip()
+    timeout = float(os.environ.get("METADATA_API_TIMEOUT", "20"))
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+    params = {"databases": ",".join(dbs)} if dbs else {}
+    resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+    resp.raise_for_status()
+    payload = resp.json() or {}
+    allowed = set(dbs) if dbs else set()
+    result: dict = {}
+
+    if isinstance(payload.get("databases"), dict):
+        for db_name, tables in payload["databases"].items():
+            if allowed and db_name not in allowed:
+                continue
+            for tname, info in (tables or {}).items():
+                cols_raw = (info or {}).get("columns") or {}
+                cols = {}
+                if isinstance(cols_raw, dict):
+                    for cname, cinfo in cols_raw.items():
+                        cols[str(cname)] = {
+                            "type": str((cinfo or {}).get("type", "")),
+                            "comment": str((cinfo or {}).get("comment", "")).strip(),
+                        }
+                elif isinstance(cols_raw, list):
+                    for cinfo in cols_raw:
+                        if isinstance(cinfo, dict) and cinfo.get("name"):
+                            cols[str(cinfo["name"])] = {
+                                "type": str(cinfo.get("type", "")),
+                                "comment": str(cinfo.get("comment", "")).strip(),
+                            }
+                result[f"{db_name}.{tname}"] = {
+                    "columns": cols,
+                    "approx_rows": int((info or {}).get("approx_rows", 0) or 0),
+                }
+        return result
+
+    if isinstance(payload.get("tables"), list):
+        for item in payload["tables"]:
+            if not isinstance(item, dict):
+                continue
+            db_name = str(item.get("database") or item.get("db") or "").strip()
+            tname = str(item.get("table") or item.get("name") or "").strip()
+            if not db_name or not tname or (allowed and db_name not in allowed):
+                continue
+            cols = {}
+            cols_raw = item.get("columns") or []
+            if isinstance(cols_raw, list):
+                for cinfo in cols_raw:
+                    if isinstance(cinfo, dict) and cinfo.get("name"):
+                        cols[str(cinfo["name"])] = {
+                            "type": str(cinfo.get("type", "")),
+                            "comment": str(cinfo.get("comment", "")).strip(),
+                        }
+            elif isinstance(cols_raw, dict):
+                for cname, cinfo in cols_raw.items():
+                    cols[str(cname)] = {
+                        "type": str((cinfo or {}).get("type", "")),
+                        "comment": str((cinfo or {}).get("comment", "")).strip(),
+                    }
+            result[f"{db_name}.{tname}"] = {
+                "columns": cols,
+                "approx_rows": int(item.get("approx_rows", 0) or 0),
+            }
+        return result
+
+    for full_name, info in payload.items():
+        if "." in str(full_name) and isinstance(info, dict) and "columns" in info:
+            db_name = str(full_name).split(".", 1)[0]
+            if allowed and db_name not in allowed:
+                continue
+            cols = {
+                str(cname): {
+                    "type": str((cinfo or {}).get("type", "")),
+                    "comment": str((cinfo or {}).get("comment", "")).strip(),
+                }
+                for cname, cinfo in (info.get("columns") or {}).items()
+            }
+            result[str(full_name)] = {"columns": cols, "approx_rows": int(info.get("approx_rows", 0) or 0)}
+    return result
+
+
 def scan_all(dbs: list) -> dict:
-    """扫描全部：{'db.table': {...}}。"""
+    """扫描全部：{'db.table': {...}}，支持 db（information_schema）与 api（元数据接口）双模式。"""
+    if _sync_mode() == "api":
+        return _scan_via_api(dbs)
     result: dict = {}
     for db in dbs:
         for tname, info in scan_database(db).items():
@@ -108,7 +203,9 @@ def diff_scan(current: dict, snapshot: dict) -> dict:
 
 
 def sample_values(db: str, table: str, column: str, ctype: str) -> str:
-    """低基数字段取 ≤10 distinct 值；数值/日期只给类型不给值。"""
+    """低基数字段取 ≤10 distinct 值；数值/日期只给类型不给值；api 模式不直连业务库采样。"""
+    if _sync_mode() == "api":
+        return "（API 元数据模式，不采样业务库值）"
     low = ctype.upper().startswith(("CHAR", "VARCHAR", "TEXT", "ENUM"))
     if not low:
         return "（数值/时间类型 %s，不采样）" % ctype
@@ -625,6 +722,131 @@ def do_rollback(which: str = "latest") -> int:
     except Exception as e:  # noqa: BLE001
         print("[sync_semantic] rollback 失败: %s" % e)
         return 1
+
+
+
+
+def list_proposals(limit: int = 20) -> list[dict]:
+    """列出 semantic/proposals/ 下的待审提案摘要（最新在前）。"""
+    if not PROPOSAL_DIR.exists():
+        return []
+    files = sorted(PROPOSAL_DIR.glob("*.yaml"), key=lambda x: x.name, reverse=True)[:limit]
+    items: list[dict] = []
+    for f in files:
+        try:
+            data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001
+            data = {}
+        diff_summary = data.get("diff_summary") or {}
+        proposals_raw = data.get("proposals") or []
+        valid_proposals = [x for x in proposals_raw if isinstance(x, dict)]
+        items.append({
+            "filename": f.name,
+            "generated_at": str(diff_summary.get("generated_at") or ""),
+            "summary": diff_summary.get("summary") or {},
+            "candidates": list(diff_summary.get("candidates") or [])[:20],
+            "proposal_count": len(valid_proposals),
+        })
+    return items
+
+
+def read_audit_log(limit: int = 15) -> list[dict]:
+    """读取 semantic/audit.log 最近记录（最新在前）。"""
+    if not AUDIT_FILE.exists():
+        return []
+    lines = [ln.strip() for ln in AUDIT_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    out: list[dict] = []
+    for ln in reversed(lines[-limit:]):
+        parts = ln.split(" ", 1)
+        out.append({"timestamp": parts[0], "detail": parts[1] if len(parts) > 1 else ""})
+    return out
+
+
+def get_semantic_status() -> dict:
+    """返回当前语义层版本、同步模式、快照状态、待审提案与最近审计记录。"""
+    sem = nlsql.load_semantic()
+    snap_ts = ""
+    if SNAPSHOT_FILE.exists():
+        snap_ts = datetime.datetime.fromtimestamp(SNAPSHOT_FILE.stat().st_mtime).isoformat(timespec="seconds")
+    proposals = list_proposals()
+    return {
+        "version": str(sem.get("version") or "1.0.0"),
+        "sync_mode": _sync_mode(),
+        "api_configured": bool(os.environ.get("METADATA_API_URL", "").strip()),
+        "databases": list(nlsql.ALLOWED_DATABASES),
+        "snapshot_exists": SNAPSHOT_FILE.exists(),
+        "snapshot_updated_at": snap_ts,
+        "pending_count": len(proposals),
+        "pending_proposals": proposals,
+        "audit_log": read_audit_log(),
+    }
+
+
+def run_sync_check(dbs: list[str] | None = None, use_llm: bool = False) -> dict:
+    """执行只读库表检测（支持 db / api 模式），绝不修改 semantic_v1.yaml。"""
+    target_dbs = dbs or list(nlsql.ALLOWED_DATABASES)
+    for db in target_dbs:
+        if db not in nlsql.ALLOWED_DATABASES:
+            return {"ok": False, "error": f"库不在白名单: {db}", "semantic_status": get_semantic_status()}
+    try:
+        current = scan_all(target_dbs)
+        SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if not SNAPSHOT_FILE.exists():
+            SNAPSHOT_FILE.write_text(json.dumps(current, ensure_ascii=False, indent=1), encoding="utf-8")
+            return {
+                "ok": True,
+                "status": "initialized",
+                "message": f"首次运行：已建快照（{len(current)} 张表）",
+                "tables_scanned": len(current),
+                "semantic_status": get_semantic_status(),
+            }
+        snapshot = json.loads(SNAPSHOT_FILE.read_text(encoding="utf-8"))
+        d = diff_scan(current, snapshot)
+        n_changes = sum(len(v) for v in d.values())
+        if n_changes == 0:
+            return {
+                "ok": True,
+                "status": "no_changes",
+                "message": "库表结构与快照一致，无变更",
+                "tables_scanned": len(current),
+                "semantic_status": get_semantic_status(),
+            }
+        sem = yaml.safe_load(SEMANTIC_FILE.read_text(encoding="utf-8"))
+        covered = yaml_covered_columns(sem)
+        candidates = [c for c in d["new_columns"] if c["column"] not in covered]
+        skipped_covered = [c for c in d["new_columns"] if c["column"] in covered]
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        header = {
+            "generated_at": datetime.datetime.now().isoformat(),
+            "summary": {k: len(v) for k, v in d.items()},
+            "candidates": [c["table"] + "." + c["column"] for c in candidates],
+            "covered_new_columns": [c["table"] + "." + c["column"] for c in skipped_covered],
+            "note": "AI 提议草稿，人工编辑确认后由第二步 --apply 合入 semantic_v1.yaml",
+        }
+        entries: list = []
+        if candidates and use_llm:
+            try:
+                entries = llm_propose(candidates, sem)
+            except Exception:  # noqa: BLE001
+                entries = []
+        PROPOSAL_DIR.mkdir(parents=True, exist_ok=True)
+        out = PROPOSAL_DIR / (ts + ".yaml")
+        body = {
+            "diff_summary": header,
+            "proposals": entries or ["（无 LLM 提议：--no-llm 模式或调用失败；候选列见头部 candidates）"],
+        }
+        out.write_text(yaml.dump(body, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        return {
+            "ok": True,
+            "status": "proposal_created",
+            "message": f"检出 {n_changes} 处结构变更，已生成待审提案 {out.name}",
+            "proposal_file": out.name,
+            "summary": header["summary"],
+            "tables_scanned": len(current),
+            "semantic_status": get_semantic_status(),
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": str(e), "semantic_status": get_semantic_status()}
 
 
 if __name__ == "__main__":

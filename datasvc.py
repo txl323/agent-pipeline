@@ -101,6 +101,20 @@ def q_artifact(ref: str) -> dict:
     return nlsql.load_result(ref)
 
 
+@app.get("/q/semantic/status")
+def q_semantic_status() -> dict:
+    """返回语义层版本、同步模式（db/api）、待审提案与审计记录。"""
+    import sync_semantic
+    return sync_semantic.get_semantic_status()
+
+
+@app.post("/q/semantic/sync")
+def q_semantic_sync(use_llm: bool = False) -> dict:
+    """触发一次只读库表结构检测（按 SCHEMA_SYNC_MODE 走 information_schema 或元数据 HTTP API）。"""
+    import sync_semantic
+    return sync_semantic.run_sync_check(use_llm=use_llm)
+
+
 @app.get("/healthz")
 def healthz() -> dict:
     """健康检查：验证数据库连通。"""

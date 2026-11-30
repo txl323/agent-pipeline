@@ -1,6 +1,7 @@
 ---
 name: data-query
 description: 业务数据查询技能。支持销售/采购/库存单指标与多指标同查、Top N 排序、同环比与自定义日期区间、按用户口径公式计算、库表结构探索及已有 artifact_ref 二次筛选复用。不用于公网检索或文件导出。
+version: "1.0.0"
 ---
 # 业务数据查询技能（SOP + Few-shot 范例）
 

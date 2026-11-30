@@ -121,6 +121,65 @@ def test_regression_baselines():
     asyncio.run(_run_all())
 
 
+
+
+# 扩展评测集（覆盖多指标 TopN、未知指标反问公式、归因诊断、显式图型、结构化报告）
+EXTENDED_EVALS = [
+    {
+        "name": "multi_metric_topn",
+        "question": "销售额最高的 5 个物料及其订单数",
+        "expect_tools": ["query_data"],
+        "expect_chart": True,
+        "forbid_refusal": True,
+    },
+    {
+        "name": "unknown_metric_ask_formula",
+        "question": "帮我查一下各区域的客户复购率是多少",
+        "expect_reply_contains": "【待确认】",
+        "expect_chart": False,
+    },
+    {
+        "name": "explicit_chart_type",
+        "question": "用水平条形图对比各区域销售额",
+        "expect_tools": ["query_data"],
+        "expect_chart": True,
+    },
+    {
+        "name": "attribution_analysis",
+        "question": "分析各物料销售额的头部集中度和是否存在异常值",
+        "expect_tools": ["query_data", "analyze_distribution"],
+    },
+    {
+        "name": "structured_report",
+        "question": "帮我查完各区域销售额后，生成一份结构化经营分析报告",
+        "expect_tools": ["query_data", "publish_report"],
+        "expect_event": "report",
+    },
+]
+
+
+async def _run_extended_evals():
+    for case in EXTENDED_EVALS:
+        res, ev = await _run_async(case["question"])
+        ctx = f"[eval:{case['name']}]"
+        reply = res.get("reply") or ""
+        assert reply, f"{ctx} 无最终回复"
+        tools_used = {d.get("tool") for n, d in ev if n == "tool_start"}
+        for t in case.get("expect_tools", []):
+            assert t in tools_used, f"{ctx} 期望调用 {t}，实际={tools_used}"
+        if "expect_reply_contains" in case:
+            assert case["expect_reply_contains"] in reply, f"{ctx} 回复缺少 {case['expect_reply_contains']}"
+        if "expect_chart" in case:
+            charts = [d for n, d in ev if n == "chart"]
+            if case["expect_chart"]:
+                assert len(charts) >= 1, f"{ctx} 期望至少 1 张图"
+            else:
+                assert not charts, f"{ctx} 不应出图"
+        if "expect_event" in case:
+            evs = [d for n, d in ev if n == case["expect_event"]]
+            assert evs, f"{ctx} 期望触发事件 {case['expect_event']}"
+        print(f"EVAL PASS: {case['name']}")
+
 if __name__ == "__main__":
     async def _main():
         for q, e, c in BASELINES:
@@ -130,4 +189,10 @@ if __name__ == "__main__":
             charts = [d for n, d in ev if n == "chart"]
             print(f"Q: {q}")
             print(f"  plans={len(plans)} charts={len(charts)} reply={reply}")
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--full", action="store_true", help="同时运行扩展端到端 Evals 评测集")
+    a = ap.parse_args()
     asyncio.run(_main())
+    if a.full:
+        asyncio.run(_run_extended_evals())

@@ -1,6 +1,7 @@
 ---
 name: chart
 description: 高级定制图表技能（Vega-Lite）。仅在需要双轴图、热力图、箱线图、分面多图或用户明确要求定制图型/换图时加载；常规单指标柱/折/饼图由 query_data(draw=true) 自动渲染，无需加载本技能。
+version: "1.0.0"
 ---
 # 高级定制图表技能（Vega-Lite 生产模板库）
 

@@ -465,8 +465,8 @@ def _compress_tool_result(tool: str, result) -> str:
         return f"搜索未返回结果: {err_msg}\n【恢复提示】你具备完整的公网 HTTP 访问能力（fetch_url）。请：①精简或更换关键词重搜；或 ②直接用 fetch_url 访问权威公开网站获取实时内容，禁止向用户说“无法联网/无法获取”。"
     if tool == "fetch_url":
         text = str(result or "")
-        if text.startswith("抓取拦截") or text.startswith("抓取失败"):
-            return f"{text}\n【恢复提示】当前 URL 抓取受阻，请改用搜索结果中的其他来源 URL 或更换公开页面重试，不要直接放弃。"
+        if text.startswith("抓取拦截") or text.startswith("抓取失败") or text.startswith("抓取受阻"):
+            return f"{text}\n【恢复提示】当前页面受反爬或校验限制无法读取正文。若已尝试 2~3 个来源仍受阻，请停止继续抓取，直接基于搜索摘要汇总已知事实并说明需前往官网/App 实时核对。"
         return text[:3000] + ("\n…（内容过长已截断）" if len(text) > 3000 else "")
     text = str(result)
     return text[:3000] + ("\n…（内容过长已截断）" if len(text) > 3000 else "")
@@ -536,7 +536,8 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     }
     if mode != "deep":
         _llm_kw["temperature"] = 0
-    llm = ChatOpenAI(**_llm_kw).bind_tools(tools)
+    raw_llm = ChatOpenAI(**_llm_kw)
+    llm = raw_llm.bind_tools(tools)
     verify_llm = ChatOpenAI(model="deepseek-chat", api_key=os.environ["DEEPSEEK_API_KEY"],
                             base_url=os.environ["DEEPSEEK_BASE_URL"], temperature=0.1)
 
@@ -570,7 +571,13 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
         _PRE_BUF_LIMIT = 48
         writer = get_stream_writer()
 
-        async for chunk in llm.astream(state["messages"]):
+        # 预算收口保护：最后一步强制切换无工具 raw_llm 并注入收尾指令，保证必定输出最终回答（绝不空手结束）
+        in_msgs = _trim_agent_messages(state["messages"])
+        active_llm = llm
+        if state["steps"] >= MAX_STEPS - 1:
+            active_llm = raw_llm
+            in_msgs = list(in_msgs) + [HumanMessage(content="（系统提示：已达本轮最大执行步数，请立即停止调用工具，直接基于目前已获取的信息给出清晰、诚实的最终答复；未获取到的数据如实说明原因与替代查询渠道。）")]
+        async for chunk in active_llm.astream(in_msgs):
             # 1. 捕获深度思考 reasoning_content（实时推送给前端思考时间线，并保留以兼容 DeepSeek 多轮工具调用）
             ak = getattr(chunk, "additional_kwargs", None) or {}
             rc = ak.get("reasoning_content")
@@ -1009,6 +1016,46 @@ def _is_premature_refusal(reply: str, trace: list) -> bool:
     # 只要本轮调过 web_search 但从未成功调用过 fetch_url，或工具链较短就拒答，即判定为早退
     used_fetch = any(t.get("tool") == "fetch_url" for t in trace)
     return not used_fetch
+
+
+
+def _trim_agent_messages(msgs: list, keep_tail: int = 6, max_chars: int = 36000) -> list:
+    """单轮循环内上下文预算裁剪：保留 System、最近用户问题与近 N 条完整消息，折叠早期冗长 ToolMessage（如 SKILL.md 正文）。"""
+    if len(msgs) <= keep_tail + 2:
+        total = sum(len(str(getattr(m, "content", "") or "")) for m in msgs)
+        if total <= max_chars:
+            return msgs
+
+    anchor_idx = -1
+    for i in range(len(msgs) - 1, -1, -1):
+        m = msgs[i]
+        if isinstance(m, HumanMessage):
+            c = str(getattr(m, "content", "") or "")
+            if not c.startswith("（验证环节：") and not c.startswith("（计划调整：") and not c.startswith("（系统核验："):
+                anchor_idx = i
+                break
+
+    tail_start = max(1, len(msgs) - keep_tail)
+    out = [msgs[0]]
+    for i in range(1, len(msgs)):
+        m = msgs[i]
+        if i >= tail_start or i == anchor_idx:
+            out.append(m)
+            continue
+        if isinstance(m, ToolMessage):
+            c = str(getattr(m, "content", "") or "")
+            if "SKILL.md 已加载" in c and len(c) > 400:
+                tc_id = getattr(m, "tool_call_id", "")
+                short = c[:220] + "\n…（已加载技能正文，为控制上下文预算已折叠）"
+                out.append(ToolMessage(content=short, tool_call_id=tc_id))
+                continue
+            if len(c) > 600:
+                tc_id = getattr(m, "tool_call_id", "")
+                short = c[:320] + "\n…（早期中间工具结果已折叠，如需明细请按 artifact_ref 检视）"
+                out.append(ToolMessage(content=short, tool_call_id=tc_id))
+                continue
+        out.append(m)
+    return out
 
 
 def _build_verify_window(msgs: list, tail_n: int = 12) -> list:
