@@ -97,6 +97,98 @@ def _validate_structure(spec: dict) -> str | None:
     return None
 
 
+
+_CN_TITLES = {
+    "value": "指标数值",
+    "sales_amount": "销售额",
+    "sales_orders": "订单数",
+    "sales_qty": "销售数量",
+    "purchase_amount": "采购额",
+    "purchase_orders": "采购订单数",
+    "inventory_qty": "库存量",
+    "customer_region": "客户区域",
+    "supplier_region": "供应商区域",
+    "material": "物料",
+    "material_code": "物料编码",
+    "customer": "客户",
+    "supplier": "供应商",
+    "order_date": "日期",
+    "order_week": "周",
+    "order_month": "月份",
+    "warehouse": "仓库",
+    "channel": "销售渠道",
+}
+
+
+def _get_cn_titles() -> dict[str, str]:
+    """优先从语义层 nlsql.semantic_labels() 动态读取中文名（新增指标自动生效），兜底 _CN_TITLES。"""
+    merged = dict(_CN_TITLES)
+    try:
+        import nlsql
+        merged.update(nlsql.semantic_labels())
+    except Exception:  # noqa: BLE001
+        pass
+    return merged
+
+
+def _apply_cn_titles(node, titles: dict[str, str] | None = None) -> None:
+    """递归为缺少显式 title 的已知英文字段补全中文坐标轴/图例标题。"""
+    if titles is None:
+        titles = _get_cn_titles()
+    if isinstance(node, dict):
+        enc = node.get("encoding")
+        if isinstance(enc, dict):
+            for ch, spec_ch in enc.items():
+                if isinstance(spec_ch, dict):
+                    f = spec_ch.get("field")
+                    if isinstance(f, str) and f in titles and "title" not in spec_ch:
+                        spec_ch["title"] = titles[f]
+                elif isinstance(spec_ch, list):
+                    for item in spec_ch:
+                        if isinstance(item, dict):
+                            f = item.get("field")
+                            if isinstance(f, str) and f in titles and "title" not in item:
+                                item["title"] = titles[f]
+        for key in ("layer", "facet", "spec", "concat", "vconcat", "hconcat", "repeat"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                _apply_cn_titles(child, titles)
+            elif isinstance(child, list):
+                for c in child:
+                    _apply_cn_titles(c, titles)
+    elif isinstance(node, list):
+        for c in node:
+            _apply_cn_titles(c, titles)
+
+
+
+def _ensure_tooltips(node) -> None:
+    """递归为每个 mark 开启 tooltip（并给无 point 的 line 补 point），确保双轴/单图悬停必有数值提示。"""
+    if isinstance(node, dict):
+        mk = node.get("mark")
+        if isinstance(mk, str):
+            mobj: dict = {"type": mk, "tooltip": True}
+            if mk in ("line", "area"):
+                mobj["point"] = True
+            node["mark"] = mobj
+        elif isinstance(mk, dict):
+            mk = dict(mk)
+            mk.setdefault("tooltip", True)
+            if mk.get("type") in ("line", "area") and "point" not in mk:
+                mk["point"] = True
+            node["mark"] = mk
+        for key in ("layer", "facet", "spec", "concat", "vconcat", "hconcat", "repeat"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                _ensure_tooltips(child)
+            elif isinstance(child, list):
+                for c in child:
+                    _ensure_tooltips(c)
+    elif isinstance(node, list):
+        for c in node:
+            _ensure_tooltips(c)
+
+
 def _apply_defaults(out: dict) -> None:
     """注入自适应宽度、默认高度与统一配色主题（保留模型显式配置）。"""
     is_compound = any(k in out for k in ("facet", "concat", "hconcat", "vconcat", "repeat"))
@@ -114,6 +206,8 @@ def _apply_defaults(out: dict) -> None:
             merged.update(cfg[k])
             cfg[k] = merged
     out["config"] = cfg
+    _apply_cn_titles(out)
+    _ensure_tooltips(out)
 
 
 def validate_inject_detail(spec: dict, result: dict) -> tuple[dict | None, str]:

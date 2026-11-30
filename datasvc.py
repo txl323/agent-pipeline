@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 import json
+import logging
 import os
 import time
 import pymysql
@@ -17,6 +18,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 import nlsql
 load_dotenv()
+_log = logging.getLogger("datasvc")
 app = FastAPI(title="Data Query Service")
 
 
@@ -48,14 +50,14 @@ def q_plan(req: PlanReq) -> dict:
     result = nlsql.run_plan(req.plan_json, allowed_regions=req.user_regions, sid=req.sid)
     if isinstance(result, dict):
         result["draw"] = req.draw
-        result["chart_type"] = req.chart_type if req.chart_type in ("bar", "pie", "line", "dual", "scatter", "stacked") else "auto"
+        result["chart_type"] = req.chart_type if req.chart_type in ("bar", "barh", "pie", "line", "dual", "scatter", "stacked") else "auto"
         # 时间维度强制折线图：趋势类查询（order_date/order_month）无论 LLM 传何图型一律 line；
         # 豁免：dual（双轴）与多子图场景由 chart 技能轻量 spec 决定，不强制覆盖
         try:
             _pj = json.loads(req.plan_json) if isinstance(req.plan_json, str) else req.plan_json
             if (isinstance(_pj, dict)
                     and any(d in (_pj.get("dimensions") or []) for d in ("order_date", "order_week", "order_month"))
-                    and result.get("chart_type") not in ("dual", "stacked", "scatter")):
+                    and result.get("chart_type") == "auto"):
                 result["chart_type"] = "line"
         except Exception:  # noqa: BLE001
             pass
@@ -75,7 +77,7 @@ def q_sql(req: SqlReq) -> dict:
     result = nlsql.free_query(req.sql, params, allowed_regions=req.user_regions, sid=req.sid)
     if isinstance(result, dict):
         result["draw"] = req.draw
-        result["chart_type"] = req.chart_type if req.chart_type in ("bar", "pie", "line", "dual", "scatter", "stacked") else "auto"
+        result["chart_type"] = req.chart_type if req.chart_type in ("bar", "barh", "pie", "line", "dual", "scatter", "stacked") else "auto"
         # artifact_ref：查询结果引用，供 chart 技能取数
         result.setdefault("artifact_ref", f"sql:{req.sid}:{int(time.time() * 1000) % 100000}")
     return result
@@ -111,7 +113,13 @@ def healthz() -> dict:
 
 
 def _startup_sync_semantic() -> None:
-    """启动时运行 sync_semantic --no-llm：感知库结构变更并生成提议，失败不阻断服务。"""
+    """启动时自动根据 semantic_v1.yaml 刷新 plan_schema.md，并运行 sync_semantic --no-llm 感知库结构变更。"""
+    try:
+        import sync_semantic
+        sync_semantic._regen_plan_schema(nlsql.load_semantic())
+        _log.info("plan_schema.md synced from semantic_v1.yaml")
+    except Exception as e:  # noqa: BLE001
+        _log.warning("plan_schema sync skipped: %s", e)
     import subprocess
     import sys
     here = os.path.dirname(os.path.abspath(__file__))
@@ -122,11 +130,11 @@ def _startup_sync_semantic() -> None:
         )
         out = (r.stdout or "").strip()
         err = (r.stderr or "").strip()
-        print(f"[datasvc] sync_semantic rc={r.returncode} {out}", flush=True)
+        _log.info("sync_semantic rc=%s %s", r.returncode, out)
         if err:
-            print(f"[datasvc] sync_semantic stderr: {err[:500]}", flush=True)
+            _log.warning("sync_semantic stderr: %s", err[:500])
     except Exception as e:  # noqa: BLE001
-        print(f"[datasvc] sync_semantic skipped: {e}", flush=True)
+        _log.warning("sync_semantic skipped: %s", e)
 
 
 if __name__ == "__main__":

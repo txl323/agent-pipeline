@@ -2,60 +2,104 @@
 name: data-query
 description: 业务数据查询技能。支持销售/采购/库存单指标与多指标同查、Top N 排序、同环比与自定义日期区间、按用户口径公式计算、库表结构探索及已有 artifact_ref 二次筛选复用。不用于公网检索或文件导出。
 ---
-# 数据查询技能
+# 业务数据查询技能（SOP + Few-shot 范例）
 
-通过数据查询服务（datasvc，HTTP API http://127.0.0.1:8005）访问业务库。SQL 编译与守门是服务内部实现细节，本技能只发 HTTP 请求。
+通过数据查询服务（`datasvc`，HTTP API `http://127.0.0.1:8005`）访问只读业务库 `bom_system` / `mdm_platform` / `sap_mock`。SQL 编译、权限下推与 EXPLAIN 护栏均在服务端完成。
 
-## 适用场景
-- 业务指标问题：销售额/订单数/销售数量/采购额/采购订单数/库存量（单值、分组、对比、趋势）
-- 结构探索：『有什么数据/什么表/什么字段/数据范围多少条』
-- 表统计速查：行数/时间范围/维度基数
-- 不适用：业务库之外的外部信息（用 web-search 技能）、导出文件（用 export-csv 技能）
+## 标准作业流程（SOP）
+1. **识别意图**：
+   - 问“有哪些表/字段/数据范围” → `explore_schema` / `table_stats`；
+   - 问“已有结果里某一项是多少/看后 20 行” → `inspect_result(artifact_ref=...)`，**绝不重查数据库**；
+   - 问预设业务指标（销售额/订单数/销量/采购额/采购单数/库存量）或用户已说明算法的指标 → **直接调用 `query_data`，不要反问**；
+   - 仅当遇到语义层未定义且用户未说明算法的指标（如自定毛利率、复购率）时，才反问让用户描述怎么算（回复末尾加 `【待确认】`）。
+2. **一次规划**：复合问题（如“对比各区域销售额，同时看按周趋势和 Top 5 物料”）应在同一轮规划好 2~3 次 `query_data` 并依次执行，系统支持一轮最多展示 **4 张不同维度的图表**。
+3. **优先语义层，慎用 `free_query`**：
+   - 同数据源单指标、多指标、Top N、自定义日期区间、同环比、用户确认后的公式（`custom_metrics`）全部走 `query_data`；
+   - 仅跨多张事实表 JOIN 或查主数据明细时才使用 `free_query`（注意受限区域用户禁用 `free_query`）。
 
-## 前置条件
-- 数据查询服务 datasvc 已在 127.0.0.1:8005 运行（脚本内部处理，无需检查）
-- 业务三库只读：bom_system / mdm_platform / sap_mock
-- 数据时间范围 2026-10-24 ~ 2026-11-23
+## 参数契约（详细字段以已内联的 `references/plan_schema.md` 为准）
+- `query_data(plan_json, draw=true, chart_type="auto")`
+- `inspect_result(artifact_ref, offset=0, limit=20, filter_col="", filter_val="")`
+- `free_query(sql, params_json="[]", draw=true, chart_type="auto")`
+- `explore_schema(database="", table="")` / `table_stats(database, table)`
 
-## 工作流程
-1. 判断问题类型：结构类 → explore_schema/table_stats；指标类 → query_data（优先）或 free_query
-2. 一次规划好需要的全部查询再执行，不要查一步看一步
-3. 同一会话已查到的数据直接复用，严禁对同一数据反复查询
-4. 优先用一次查询拿到全部所需数据（如带占比的分组查询），避免先查总量再逐个查明细
+## 高质量 Plan JSON 范例（Few-shot）
 
-## 参数契约
-完整契约（合法指标/维度/过滤字段/时间宏/物理列名映射）以 `references/plan_schema.md` 为唯一真相——由语义层 semantic_v1.yaml 自动生成（sync_semantic --apply/--rollback 会重生成），不要在本文件重复罗列字段。
+### 范例 1：多指标同查 + Top N 排序（“销售额最高的 5 个物料及其订单数”）
+```json
+{
+  "metrics": ["sales_amount", "sales_orders"],
+  "dimensions": ["material"],
+  "order_by": {"field": "sales_amount", "direction": "desc"},
+  "limit": 5,
+  "time_macro": "all"
+}
+```
 
-- **query_data(plan_json, draw, chart_type)**：Plan JSON 语义层查询，口径有保障，优先使用
-  - 支持单指标 `metric` 或同数据源多指标 `metrics: ["sales_amount", "sales_orders"]`
-  - 支持 `order_by: {"field": ..., "direction": "asc"|"desc"}`、`limit: N`（Top N / 垫底排行）与 `date_range: ["YYYY-MM-DD", "YYYY-MM-DD"]`
-  - metric / dimensions / filters / time_macro 的合法取值：一律以 plan_schema.md 为准（支持 order_date / order_week / order_month）
-  - filters 形如 [{field, op, value}]，field 须在 plan_schema.md 过滤字段白名单内
-  - draw：分布/趋势/占比/对比类多行数据 true；结构/单值/清单 false
-  - chart_type：bar/pie/line/auto
-- **free_query(sql)**：受控 SELECT，表必须带库名前缀（如 sap_mock.sap_sales_orders）。注意：material 是语义层合法维度，物理列名是 material_name
-- **explore_schema(database, table)**：库表结构探索，database 限 bom_system/mdm_platform/sap_mock
-- **table_stats(database, table)**：行数/时间范围（自动识别日期列）/低基数字段去重数
+### 范例 2：垫底排行 + 任意自定义日期区间（`date_range` 支持任意合法 `YYYY-MM-DD` 起止日，不受预设时间宏限制）
+```json
+{
+  "metric": "sales_qty",
+  "dimensions": ["material"],
+  "date_range": ["YYYY-MM-01", "YYYY-MM-15"],
+  "order_by": {"field": "sales_qty", "direction": "asc"},
+  "limit": 5
+}
+```
 
-## 决策规则
-1. 语义层能表达（指标+维度+过滤都在 plan_schema.md 内）→ query_data（口径有保障，优先）
-2. 同环比问题（环比/同比/比上月/比去年/增长多少）：单次 query_data 即可——在 plan JSON 中加 "compare": "mom"（环比）或 "compare": "yoy"（同比），time_macro 任意填（服务端自动按口径覆盖）。结果里会带 compare 字段：periods（两期实际日期范围）+ 按维度对齐的 current/previous/growth_pct（增幅百分比由代码计算，不要自己心算）。口径为同期对齐：本月 1 日至今 vs 上月同天数（mom）或去年同月同天数（yoy），回复时须带上两期日期范围说明口径；growth_pct 为 null 表示上期无数据或为 0（如同比去年同期早于数据起点），不得编造
-3. **已知 vs 未知指标边界**：语义层已定义的指标、以及用户已在问题中写明算法或本会话已确认口径的指标，**一律直接查数计算，不要反问**；**仅当**遇到语义层未定义且口径未知的指标时，才反问请用户描述怎么算（回复末尾加 `【待确认】`）。拿到用户算法后，同数据源直接转 `query_data` 的 `datasource` + `custom_metrics: [{"name": "...", "formula": "..."}]` 自动计算出数，跨事实表再走 `free_query` 或分步计算
-4. 不确定数据结构 → 先 explore_schema 再回来查询
-5. 用户问法有歧义（没说清指标/时间范围/对象）→ 先用选项式反问澄清，不要猜测
+### 范例 3：同环比同期对齐（“各区域本月销售额环比”）
+```json
+{
+  "metric": "sales_amount",
+  "dimensions": ["customer_region"],
+  "compare": "mom"
+}
+```
+> 返回的 `compare` 字段包含两期对齐日期 `periods` 及代码算好的 `current` / `previous` / `growth_pct`，严禁自己心算；`growth_pct` 为 `null` 时如实说明上期无数据。
 
-## 失败处理
-- query_data 返回 ok=false：根据 error 提示修正后重试（换指标名/维度名/操作符大写）
-- free_query 被守门拦截：按提示调整 SQL（加过滤条件/加 LIMIT/换白名单内的表）
-- 工具失败时换写法再试，不要原样重试
+### 范例 4：任意双期对比（支持任意两个 `date_range` 或时间宏对比）
+```json
+{
+  "metric": "sales_amount",
+  "dimensions": ["channel"],
+  "compare": {
+    "current": ["YYYY-MM-01", "YYYY-MM-15"],
+    "previous": ["YYYY-MM-16", "YYYY-MM-31"],
+    "label": "11月上半月 vs 10月下半月"
+  }
+}
+```
+
+### 范例 5：用户确认口径后的动态计算公式（用户说“客单价按销售额除以订单数算”）
+```json
+{
+  "datasource": "sales",
+  "custom_metrics": [
+    {"name": "avg_order_value", "formula": "ROUND(sales_amount / NULLIF(sales_orders, 0), 2)"}
+  ],
+  "dimensions": ["customer_region"],
+  "order_by": {"field": "avg_order_value", "direction": "desc"}
+}
+```
+
+### 范例 6：按周/按月趋势（`order_week` / `order_month`）
+```json
+{
+  "metric": "sales_amount",
+  "dimensions": ["order_week"],
+  "time_macro": "all"
+}
+```
+
+## 常见错误与修正对照（Anti-patterns）
+| 错误现象 | 原因 | 正确修正 |
+|---|---|---|
+| `未知维度: material_name` | 混淆语义维度名与物理列名 | `query_data` 用 `material`；仅 `free_query` 写 SQL 时用 `so.material_name` |
+| `多指标查询要求同一数据源` | 混查 `sales_amount` 与 `purchase_amount` | 拆成两次 `query_data` 分别查询 |
+| `操作符不允许: like` | `op` 小写 | 过滤操作符必须大写（`=`, `IN`, `LIKE`） |
+| 查出来 0 行 | 时间范围超出数据区间 | 先调用 `table_stats("sap_mock", "sap_sales_orders")` 确认真实日期边界再重查 |
 
 ## 输出约束
-- 所有数字必须来自工具返回结果，严禁编造
-- 查询结果已自动图表化展示给用户，回复默认只写 3-5 句关键结论与解读，不重复输出数据明细
-- 对比类问题主动覆盖隐含关注点（谁最高谁最低/差距多大/是否异常）
-- 结果只有一行时系统不生成图表，须向用户解释原因并建议可画图的替代问法
-- 结果 ≤ 20 行时必须逐项列全每一条（名称+数值），禁止用『第五名』『其余』『另一个』等模糊指代代替未列出的项
-
-## 资源引用
-- `references/plan_schema.md`：合法指标/维度/过滤字段/时间宏/物理列名映射（参数契约唯一真相）
-- 脚本：`scripts/data_query.py`（HTTP 客户端，调用 http://127.0.0.1:8005）
+- 所有数值必须来自工具返回或统计摘要，严禁编造或外推未返回的行；
+- 结果 ≤ 20 行时逐项列全，禁止用“第五名”“其余”等模糊指代；
+- 画图规则：分布/趋势/对比多行数据 `draw=true`；单值/结构探索/中间步骤 `draw=false`（单行指标系统会自动展示 KPI 卡片）。

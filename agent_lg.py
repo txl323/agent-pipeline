@@ -14,11 +14,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import time
-import asyncio
 from typing import Any, Callable, TypedDict
 
 from dotenv import load_dotenv
@@ -149,11 +149,18 @@ SYSTEM_PROMPT = """你是一个能干的智能助手，通过技能（skills）�
 2. 技能的详细用法在 load_skill 加载的 SKILL.md 正文中，调用工具时按其参数契约传参；
 3. 一次规划：回答前想清楚需要哪几个查询，一次规划好再执行，不要查一步看一步；
 4. 数据复用：同一会话内已查到的数据直接复用，严禁对同一数据反复查询；
-5. 失败处理：工具返回 ok=false 时，根据 error 提示修正后重试（换指标名/维度名/调整 SQL），不要原样重试；
+5. 失败自愈与反早退铁律：工具返回失败、空结果或仅是部分摘要时，**严禁直接回复“无法联网/无法获取/做不到/不支持”**——必须根据工具恢复提示切换策略重试（换关键词、改用 `fetch_url` 直连权威公开页面、或改用 `LIKE`/`table_stats` 核对口径），至少尝试一种备选路径仍受阻后再如实说明具体障碍；
 6. 歧义与未知指标处理：语义层已预设的指标、或用户已说明算法/本会话已确认过口径的指标，直接查询计算，严禁多余反问；仅当用户询问语义层未定义且口径未知的业务指标（如自定毛利率、复购率等）或问法存在真实歧义时，才先反问让用户描述计算公式（回复末尾加【待确认】），收到后立即自动计算并出数；
-7. 画图规范：分布/趋势/占比/对比类多行数据 draw=true；结构/字段/单值/清单类 draw=false；中间步骤查询一律 draw=false；用户明确要求图型（双轴/热力/箱线/facet 等）或说『画图』时，必须先 load_skill 加载 chart 技能，按其 SKILL.md 直接编写 Vega-Lite spec（encoding.field 必须是结果集真实列名；禁止写 data 字段和业务数据值；布局数字如 width/maxbins 合法），然后用 validate_inject 校验并注入数据生成图表；非法 spec 按错误提示修正后重试，仍非法走默认图型（无需 load_skill，系统按查询返回的 chart_type 兜底出图）；
+7. 两套出图机制 + AI 主动图表提示：
+   - **默认智能组（用户未指定图型）**：多行数据 `draw=true`，按特征选 `chart_type`——时间走势用 `line`、单维正数占比(≤8项)用 `pie`、长名称排行用 `barh`、普通对比用 `bar`、双指标量纲悬殊用 `dual`、二维交叉用 `stacked`；单行指标/结构探索/中间查询 `draw=false`（单行自动内嵌 KPI 卡）；
+   - **用户显式组（用户明确要求某图型）**：严格按用户指定执行，绝不擅自改图型——基础图型（`bar`/`barh`/`line`/`pie`/`dual`/`stacked`/`scatter`）直接传对应 `chart_type`；高级图型（热力图/箱线图/分面/多图层）先 `load_skill("chart")` 编写不含 `data` 的 Vega-Lite spec 并调用 `validate_inject` 校验注入；
+   - **AI 主动图表提示**：若用户指定图型与数据硬冲突（如含负数画饼图、单行画趋势图），说明原因并给出最合适替代图；若软不适配（如超过 10 项画饼图），照常出图并主动附一句简短优化建议（如“分类较多饼图偏挤，可在画布右上角一键切为水平条形图”）。
 8. 导出门槛：export_csv 仅在用户消息中出现明确导出意图（导出/下载/保存文件/要 CSV/拿明细文件）时才可使用；用户只是想看数据时一律用 data-query 查询展示，禁止擅自导出文件；意图模糊时先反问确认；
-9. 回答规范：所有数字必须来自工具返回结果，严禁编造；结果已图表化展示时回复只写 3-5 句关键结论；对比类问题必须覆盖最高/最低/差距/异常；引用 URL 必须真实。结果 ≤ 20 行时必须逐项列全每一条，禁止用『第五名』『其余』『另一个』等模糊指代代替未列出的项。
+9. 结构化回答规范（重要）：
+   - 所有数字与 URL 必须严格来自工具返回结果，严禁编造；结果 ≤ 20 行时必须逐项列全，禁止用『第五名』『其余』等模糊指代；
+   - **结论先行**：首句加粗直接给出核心结论与关键数值（统一千分位，大额可附万/亿，同环比必须标注两期日期口径与 +/- 涨跌幅）；
+   - **层次清晰**：使用简洁的加粗引导要点或紧凑 Markdown 表格呈现核心对比，主动覆盖最高/最低、差距倍数、头部占比或异常波动；图表与完整明细会在右侧画布展示，对话正文保持精炼易扫读；
+   - **推荐追问**：每次数据分析回答末尾（非【待确认】反问轮）另起一行输出 2~3 个具体可执行的下一步追问，严格按格式 `【推荐追问】问题1 | 问题2 | 问题3`（前端会自动渲染为可点击按钮）。
 
 【技能记忆】以下是跨会话的技能使用记录，供参考避免重复失败尝试：
 {skill_memory}"""
@@ -172,6 +179,12 @@ class AgentState(TypedDict):
     steps: int
     pending_calls: list
     final_reply: str
+    loaded_skills: list[str]
+    chart_candidates: list[dict]
+    last_query_result: dict
+    artifact_results: dict[str, dict]
+    report: dict | None
+    good_plan: str
 
 
 def _build_skill_tools(skills: dict) -> tuple[list[dict], dict, dict]:
@@ -205,12 +218,12 @@ def _build_skill_tools(skills: dict) -> tuple[list[dict], dict, dict]:
 _PARAM_SCHEMAS = {
     "query_data": ({"plan_json": {"type": "string", "description": "Plan JSON 字符串，支持 metric / metrics、custom_metrics([{name,formula}])+datasource(按用户确认后的计算公式执行)、dimensions、filters、time_macro、date_range、order_by、limit、compare"},
                     "draw": {"type": "boolean", "description": "是否生成图表"},
-                    "chart_type": {"type": "string", "enum": ["bar", "pie", "line", "scatter", "dual", "stacked", "auto"]}}, ["plan_json"]),
-    "free_query": ({"sql": {"type": "string", "description": "SELECT 语句，表带库名前缀如 sap_mock.sap_sales_orders"},
+                    "chart_type": {"type": "string", "enum": ["bar", "barh", "pie", "line", "scatter", "dual", "stacked", "auto"]}}, ["plan_json"]),
+    "free_query": ({"sql": {"type": "string", "description": "SELECT 语句，表名必须带库名前缀（先用 explore_schema 查看可用库表）"},
                      "params_json": {"type": "string", "description": "参数 JSON 数组"},
                      "draw": {"type": "boolean"},
-                     "chart_type": {"type": "string", "enum": ["bar", "pie", "line", "scatter", "dual", "stacked", "auto"]}}, ["sql"]),
-    "explore_schema": ({"database": {"type": "string", "description": "库名：bom_system/mdm_platform/sap_mock"},
+                     "chart_type": {"type": "string", "enum": ["bar", "barh", "pie", "line", "scatter", "dual", "stacked", "auto"]}}, ["sql"]),
+    "explore_schema": ({"database": {"type": "string", "description": "业务库名（留空返回全部白名单库及表清单）"},
                         "table": {"type": "string", "description": "表名"}}, []),
     "table_stats": ({"database": {"type": "string"}, "table": {"type": "string"}}, ["database", "table"]),
     "web_search": ({"query": {"type": "string", "description": "搜索关键词"},
@@ -236,6 +249,10 @@ _PARAM_SCHEMAS = {
                           "dim_col": {"type": "string", "description": "归因维度列名（可选）"},
                           "value_col": {"type": "string", "description": "数值列名（可选）"},
                           "top_n": {"type": "integer", "description": "Top 拉动/拖累项数量（默认 5）"}}, ["current_ref", "previous_ref"]),
+    "analyze_price_volume": ({"current_amount": {"type": "number", "description": "本期总金额"},
+                              "current_qty": {"type": "number", "description": "本期总数量/订单数"},
+                              "previous_amount": {"type": "number", "description": "上期总金额"},
+                              "previous_qty": {"type": "number", "description": "上期总数量/订单数"}}, ["current_amount", "current_qty", "previous_amount", "previous_qty"]),
     "publish_report": ({"conclusion": {"type": "string", "description": "1-2 句核心总结论"},
                         "findings": {"type": "array", "items": {"type": "string"}, "description": "关键发现列表"},
                         "evidence": {"type": "array", "items": {"type": "string"}, "description": "真实数据证据列表"},
@@ -253,6 +270,98 @@ def _patch_tool_schemas(tools: list[dict]) -> None:
         if name in _PARAM_SCHEMAS:
             props, req = _PARAM_SCHEMAS[name]
             t["function"]["parameters"] = {"type": "object", "properties": props, "required": req}
+
+
+
+
+def _sanitize_tool_args(fname: str, args: dict) -> dict:
+    """发往前端时间线的参数脱敏：不暴露底层物理 SQL 语句。"""
+    if not isinstance(args, dict):
+        return {}
+    out = dict(args)
+    if "sql" in out:
+        out["sql"] = "（受控只读查询，已隐藏底层语句）"
+    return out
+
+
+def _human_tool_label(fname: str, args: dict) -> str:
+    """将底层工具调用转为人类可读的中文步骤标题。"""
+    if fname == "load_skill":
+        return f"加载技能：{args.get('skill_name', '')}"
+    if fname == "load_skill_resource":
+        return f"读取技能参考：{args.get('rel_path', '')}"
+    if fname == "query_data":
+        try:
+            pj = json.loads(args.get("plan_json") or "{}") if isinstance(args.get("plan_json"), str) else (args.get("plan_json") or {})
+        except Exception:  # noqa: BLE001
+            pj = {}
+        ms = pj.get("metrics") or ([pj.get("metric")] if pj.get("metric") else [c.get("name") for c in (pj.get("custom_metrics") or [])])
+        dims = pj.get("dimensions") or []
+        m_txt = "、".join(str(x) for x in ms if x) or "业务指标"
+        d_txt = f"（按{'/'.join(str(d) for d in dims)}）" if dims else ""
+        return f"查询语义数据：{m_txt}{d_txt}"
+    if fname == "free_query":
+        return "执行受控 SQL 查询"
+    if fname == "explore_schema":
+        db = args.get("database") or "全部业务库"
+        tbl = f".{args['table']}" if args.get("table") else ""
+        return f"探索数据结构：{db}{tbl}"
+    if fname == "table_stats":
+        return f"统计表概况：{args.get('database', '')}.{args.get('table', '')}"
+    if fname == "inspect_result":
+        return f"复用已有结果：{args.get('artifact_ref', '')[:16]}"
+    if fname == "validate_inject":
+        return "校验并生成定制图表（Vega-Lite）"
+    if fname == "analyze_distribution":
+        return "执行分布集中度与异常值诊断"
+    if fname == "analyze_variance":
+        return "执行双期涨跌归因拆解"
+    if fname == "analyze_price_volume":
+        return "执行量价双因素拆分（销量 vs 均价）"
+    if fname == "publish_report":
+        return "生成结构化分析报告卡片"
+    if fname == "export_csv":
+        return f"导出 CSV 文件：{args.get('filename') or '自动命名'}"
+    if fname == "web_search":
+        return f"检索公网信息：{str(args.get('query', ''))[:30]}"
+    if fname == "fetch_url":
+        return f"抓取网页正文：{str(args.get('url', ''))[:40]}"
+    return f"执行工具：{fname}"
+
+
+def _human_tool_summary(fname: str, result) -> tuple[bool, str]:
+    """提炼工具执行结果的单行中文摘要与成功状态。"""
+    if isinstance(result, dict):
+        ok = result.get("ok") is not False
+        if not ok:
+            return False, str(result.get("error") or "执行失败")[:120]
+        if fname in ("query_data", "free_query"):
+            rc = result.get("row_count", len(result.get("rows") or []))
+            extra = " · 含同环比" if result.get("compare") else ""
+            return True, f"成功返回 {rc} 行数据{extra}"
+        if fname == "load_skill":
+            return True, f"已加载 {result.get('skill')} (v{result.get('version', '1.0')})"
+        if fname == "validate_inject":
+            return True, "图表规范校验通过并已注入数据"
+        if fname == "analyze_distribution":
+            return True, f"总量 {result.get('total')}，检出 {len(result.get('anomalies') or [])} 个异常点"
+        if fname == "analyze_variance":
+            return True, f"总变化 {result.get('total_delta')}（{result.get('total_growth_pct')}%）"
+        if fname == "analyze_price_volume":
+            return True, f"{result.get('driver', '')}（量变 {result.get('volume_effect')} / 价变 {result.get('price_effect')}）"
+        if fname == "publish_report":
+            return True, "结构化分析报告已推送到右侧画布"
+        if fname == "export_csv":
+            return True, f"已导出 {result.get('row_count', 0)} 行至 {result.get('download_url') or result.get('file', '')}"
+        if fname == "inspect_result":
+            return True, f"命中 {result.get('matched_count', 0)} 行（当前展示 {result.get('row_count', 0)} 行）"
+        return True, "执行完成"
+    if isinstance(result, list):
+        return True, f"返回 {len(result)} 条结果"
+    s = str(result or "")
+    if s.startswith("抓取拦截") or s.startswith("抓取失败"):
+        return False, s[:120]
+    return True, s[:100] or "执行完成"
 
 
 def _compress_tool_result(tool: str, result) -> str:
@@ -287,7 +396,9 @@ def _compress_tool_result(tool: str, result) -> str:
             cover = "结果已截断（LIMIT），仅展示前 3 行，分析仅基于已返回行，禁止外推。"
 
         single = row_count <= 1
-        if single:
+        if row_count == 0:
+            chart_note = "注意：查询返回 0 行。【恢复提示】请核对过滤条件（可用 LIKE 模糊匹配）或调用 table_stats 检查数据时间边界，确认非条件写错后再作答。"
+        elif single:
             chart_note = "注意：结果只有一行，系统未生成图表。如用户要求画图，必须解释原因并建议对比/分布类问法。"
         elif result.get("draw", True):
             if row_count <= 20:
@@ -309,11 +420,21 @@ def _compress_tool_result(tool: str, result) -> str:
         return (f"查询成功，共 {row_count} 行\n"
                 f"列: {cols}\n数据:\n{preview}\n覆盖声明: {cover}\nSQL: {result.get('sql', '')}\n{chart_note}"
                 f"{stats_line}{ref_line}\n注意：分析结论中的数字必须使用统计摘要与已展示行中的真实数字，严禁编造或外推未返回的行。")
-    if tool == "web_search" and isinstance(result, list):
-        lines = []
-        for r in result[:6]:
-            lines.append(f"- {str(r.get('title', ''))[:60]}\n  {str(r.get('snippet', ''))[:120]}\n  来源: {r.get('url', '')}")
-        return "\n".join(lines) if lines else "（无搜索结果）"
+    if tool in ("query_data", "free_query") and isinstance(result, dict) and not result.get("ok"):
+        return f"查询失败: {result.get('error', '未知错误')}\n【恢复提示】请根据报错修正指标/维度/过滤操作符或日期范围后重试；若不确定表结构或时间边界，先调用 explore_schema / table_stats。"
+    if tool == "web_search":
+        if isinstance(result, list) and result:
+            lines = []
+            for r in result[:6]:
+                lines.append(f"- {str(r.get('title', ''))[:60]}\n  {str(r.get('snippet', ''))[:160]}\n  来源: {r.get('url', '')}")
+            return "\n".join(lines) + "\n（若摘要信息不足，请挑选最相关的来源 URL 调用 fetch_url 读取正文）"
+        err_msg = result.get("error", "无搜索结果") if isinstance(result, dict) else "无搜索结果"
+        return f"搜索未返回结果: {err_msg}\n【恢复提示】你具备完整的公网 HTTP 访问能力（fetch_url）。请：①精简或更换关键词重搜；或 ②直接用 fetch_url 访问权威公开网站获取实时内容，禁止向用户说“无法联网/无法获取”。"
+    if tool == "fetch_url":
+        text = str(result or "")
+        if text.startswith("抓取拦截") or text.startswith("抓取失败"):
+            return f"{text}\n【恢复提示】当前 URL 抓取受阻，请改用搜索结果中的其他来源 URL 或更换公开页面重试，不要直接放弃。"
+        return text[:3000] + ("\n…（内容过长已截断）" if len(text) > 3000 else "")
     text = str(result)
     return text[:3000] + ("\n…（内容过长已截断）" if len(text) > 3000 else "")
 
@@ -367,29 +488,27 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
         },
     })
     _patch_tool_schemas(tools)
-    # 已加载技能集合（门禁：未加载技能的底层工具拒绝执行）
-    loaded_skills: set[str] = set()
-    # 图表候选（统一出图：工具执行只暂存，验证通过/流程收尾后只发最后一张）
-    chart_candidate: list[dict] = []
-    # 最近成功查询结果槽位（完整 columns/rows）：validate_inject 显式取数，
-    # 不依赖会被 clear() 的 chart_candidate，规避时序问题
-    last_query_result: dict = {}
-    artifact_results: dict[str, dict] = {}
-    report_holder: list[dict] = []
+    # 运行时状态全部收口至 AgentState（可被 LangGraph Checkpointer 完整快照与回放）
 
     skill_list = "\n".join(f"- {sk.name}: {sk.description}" for sk in skills.values())
     system_text = SYSTEM_PROMPT.replace("{skill_list}", skill_list).replace("{skill_memory}", sr.memory_context())
 
     model = "deepseek-reasoner" if mode == "deep" else "deepseek-chat"
-    llm = ChatOpenAI(model=model, api_key=os.environ["DEEPSEEK_API_KEY"],
-                     base_url=os.environ["DEEPSEEK_BASE_URL"],
-                     temperature=0, streaming=True).bind_tools(tools)
+    _llm_kw: dict[str, Any] = {
+        "model": model,
+        "api_key": os.environ["DEEPSEEK_API_KEY"],
+        "base_url": os.environ["DEEPSEEK_BASE_URL"],
+        "streaming": True,
+    }
+    if mode != "deep":
+        _llm_kw["temperature"] = 0
+    llm = ChatOpenAI(**_llm_kw).bind_tools(tools)
     verify_llm = ChatOpenAI(model="deepseek-chat", api_key=os.environ["DEEPSEEK_API_KEY"],
                             base_url=os.environ["DEEPSEEK_BASE_URL"], temperature=0.1)
 
     hist: list = [SystemMessage(content=system_text)]
     for m in messages:
-        content = (m.get("content") or "").split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()
+        content = (m.get("content") or "").split("<!--THINK:")[0].split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()
         if not content:
             continue
         hist.append(HumanMessage(content=content) if m.get("role") == "user" else AIMessage(content=content))
@@ -404,14 +523,13 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
             + _cached_plan +
             "\n先 load_skill 加载 data-query 技能，然后按上述计划原样调用 query_data（参数不变），拿到结果后直接作答。")
         yield ("status", {"text": "（命中计划缓存，复用已确认查询计划）"})
-    # 本轮成功计划采集容器（首个成功的 query_data 计划）
-    _good_plan: list[str] = []
     # ---------------- 图节点 ----------------
 
     async def agent_node(state: AgentState) -> dict:
-        """agent 节点：LLM 流式决策（带过程话术预缓冲与 reply_clear，消除前端闪烁）。"""
+        """agent 节点：LLM 流式决策（修复 DeepSeek reasoning_content 流式透传与保留 + 防闪烁预缓冲）。"""
         tc_acc: dict[int, dict] = {}
         buffer = ""
+        reasoning_buf = ""
         pre_buf = ""
         flushed_reply = False
         has_tc = False
@@ -419,6 +537,13 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
         writer = get_stream_writer()
 
         async for chunk in llm.astream(state["messages"]):
+            # 1. 捕获深度思考 reasoning_content（实时推送给前端思考时间线，并保留以兼容 DeepSeek 多轮工具调用）
+            ak = getattr(chunk, "additional_kwargs", None) or {}
+            rc = ak.get("reasoning_content")
+            if rc:
+                reasoning_buf += rc
+                writer(("thinking", {"text": rc}))
+
             tccs = getattr(chunk, "tool_call_chunks", None) or []
             if tccs and not has_tc:
                 has_tc = True
@@ -460,24 +585,33 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                 args = {}
             norm.append({"name": acc["name"], "args": args,
                          "id": acc["id"] or f"call_{state['steps']}_{i}"})
-        # 过程话术分离：有工具调用的轮次 content 只进 status（过程面板），
-        # 不混入正式回复与会话历史；最终回复一次性 emit（不逐字流式）
-        if norm:
-            if buffer:
-                get_stream_writer()(("status", {"text": buffer}))
-        ai = AIMessage(content=buffer if buffer else "（正在调用工具）")
+        if norm and buffer:
+            writer(("status", {"text": buffer}))
+        ai_kwargs = {"reasoning_content": reasoning_buf} if reasoning_buf else {}
+        ai = AIMessage(content=buffer if buffer else "（正在调用工具）", additional_kwargs=ai_kwargs)
         if norm:
             ai.tool_calls = norm
         return {"messages": state["messages"] + [ai], "pending_calls": norm,
                 "final_reply": buffer, "steps": state["steps"] + 1}
 
     async def skill_node(state: AgentState) -> dict:
-        """skill_exec 节点：执行技能函数 + 记忆写入。"""
+        """skill_exec 节点：状态全部读写自 AgentState；无依赖工具通过 asyncio.gather 并行执行。"""
         msgs = list(state["messages"])
         trace = list(state["trace"])
         evidences = list(state["evidences"])
+        loaded_skills = list(state.get("loaded_skills") or [])
+        loaded_set = set(loaded_skills)
+        chart_candidates = [dict(c) for c in (state.get("chart_candidates") or [])]
+        last_query_result = dict(state.get("last_query_result") or {})
+        artifact_results = dict(state.get("artifact_results") or {})
+        report_val = state.get("report")
+        good_plan = str(state.get("good_plan") or "")
         step = state["steps"]
-        for tc in state["pending_calls"]:
+        writer = get_stream_writer()
+
+        # 预处理参数
+        parsed_calls: list[tuple[int, dict, str, dict]] = []
+        for idx, tc in enumerate(state["pending_calls"]):
             fname = tc["name"]
             args = tc.get("args") or {}
             if isinstance(args, str):
@@ -485,9 +619,16 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     args = json.loads(args)
                 except json.JSONDecodeError:
                     args = {}
-            get_stream_writer()(("tool_start", {"tool": fname, "args": args}))
+            parsed_calls.append((idx, tc, fname, args))
+
+        # 阶段 1：先顺序处理 load_skill（确保同轮后续工具通过技能门禁）
+        results_by_idx: dict[int, tuple[dict | str | list, float, bool]] = {}
+        remaining: list[tuple[int, dict, str, dict]] = []
+        for item in parsed_calls:
+            idx, tc, fname, args = item
             if fname == "load_skill":
-                # 渐进式披露第二层：按需加载技能正文，并附带 references/ 清单（data-query 自动内联 plan_schema.md）
+                t0 = time.time()
+                writer(("tool_start", {"tool": fname, "label": _human_tool_label(fname, args), "args": _sanitize_tool_args(fname, args)}))
                 sname = str(args.get("skill_name", "")).strip()
                 try:
                     body = sr.load_skill_body(sname)
@@ -498,170 +639,200 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                         body = body + "\n\n---\n" + sr.load_skill_resource(sname, "references/plan_schema.md")
                     elif res_list:
                         body = body + "\n\n可用参考资源（可用 load_skill_resource 按需读取）: " + ", ".join(res_list)
-                    loaded_skills.add(sname)
-                    result = {"ok": True, "skill": sname, "version": ver, "body": body}
-                    get_stream_writer()(("skill_loaded", {"skill": sname, "version": ver,
-                                          "body_path": f"skills/{sname}/SKILL.md",
-                                          "resources": [f"skills/{sname}/SKILL.md"] + [f"skills/{sname}/{r}" for r in res_list]}))
+                    if sname not in loaded_set:
+                        loaded_set.add(sname)
+                        loaded_skills.append(sname)
+                    res = {"ok": True, "skill": sname, "version": ver, "body": body}
+                    writer(("skill_loaded", {"skill": sname, "version": ver,
+                                             "body_path": f"skills/{sname}/SKILL.md",
+                                             "resources": [f"skills/{sname}/SKILL.md"] + [f"skills/{sname}/{r}" for r in res_list]}))
                 except Exception as e:  # noqa: BLE001
-                    result = {"ok": False, "error": f"技能加载失败: {e}"}
-            elif fname == "load_skill_resource":
+                    res = {"ok": False, "error": f"技能加载失败: {e}"}
+                results_by_idx[idx] = (res, t0, False)
+            else:
+                remaining.append(item)
+
+        # 阶段 2：将需确认门或依赖当前轮查询结果的工具（validate_inject/publish_report）与可并行工具分组
+        parallel_batch: list[tuple[int, dict, str, dict]] = []
+        serial_batch: list[tuple[int, dict, str, dict]] = []
+        for item in remaining:
+            _, _, fname, args = item
+            if _gate_reason(fname, args) or fname in ("validate_inject", "publish_report"):
+                serial_batch.append(item)
+            else:
+                parallel_batch.append(item)
+
+        async def _exec_one(item: tuple[int, dict, str, dict], cur_artifacts: dict, cur_last: dict) -> tuple[int, dict | str | list, float, bool]:
+            idx, tc, fname, args = item
+            t0 = time.time()
+            writer(("tool_start", {"tool": fname, "label": _human_tool_label(fname, args), "args": _sanitize_tool_args(fname, args)}))
+            if fname == "load_skill_resource":
                 sname = str(args.get("skill_name", "")).strip()
                 rpath = str(args.get("rel_path", "")).strip()
                 try:
-                    text = sr.load_skill_resource(sname, rpath)
-                    result = {"ok": True, "skill": sname, "rel_path": rpath, "content": text}
+                    return idx, {"ok": True, "skill": sname, "rel_path": rpath, "content": sr.load_skill_resource(sname, rpath)}, t0, False
                 except Exception as e:  # noqa: BLE001
-                    result = {"ok": False, "error": f"资源读取失败: {e}"}
-            elif skill_of.get(fname) and skill_of[fname] not in loaded_skills:
-                # 门禁：未加载技能的底层工具拒绝执行，引导模型先 load_skill
+                    return idx, {"ok": False, "error": f"资源读取失败: {e}"}, t0, False
+            if skill_of.get(fname) and skill_of[fname] not in loaded_set:
                 owner = skill_of[fname]
-                result = {"ok": False, "error": f"技能 {owner} 未加载：请先调用 load_skill（skill_name 为 {owner}）加载其 SKILL.md，阅读参数契约后再调用 {fname}"}
-            else:
-                fn = registry.get(fname)
-                if fn is None:
-                    result = {"ok": False, "error": f"未知工具: {fname}"}
-                else:
-                    # 确认门（阶段③）：敏感/大结果集查询须用户确认后才执行
-                    reason = _gate_reason(fname, args)
-                    if reason:
-                        gate_payload = {"tool": fname, "reason": reason,
-                                        "args": {k: args.get(k) for k in ("sql", "plan_json") if k in args}}
-                        if confirm_handler is not None:
-                            # 服务端路径：异步回调等待用户应答（confirm_request 由 server 发出）
-                            approved = bool(await confirm_handler(gate_payload))
-                        else:
-                            # 无确认通道时的兜底：拒绝执行，防止敏感查询旁路
-                            approved = False
-                        if not approved:
-                            get_stream_writer()(("tool_end", {"tool": fname, "preview": "用户已拒绝本次查询"}))
-                            trace.append({"round": step, "tool": fname,
-                                          "query": "（确认门：用户拒绝）" + str(args)[:100], "urls": []})
-                            msgs.append(ToolMessage(content="用户拒绝了本次查询。注意：这是用户明确意愿，禁止再用 free_query 或同类大范围查询重试（会被再次拒绝）。只能：①改用语义层 query_data 并加时间范围/过滤条件缩小结果集；②或直接基于已有数据回答，并向用户说明被拒原因与替代问法",
-                                                    tool_call_id=str(tc.get("id") or f"call_{step}")))
-                            continue
-                    try:
-                        _ctx = {"user_regions": user_regions, "sid": sid, "artifact_results": artifact_results}
-                        if fname in ("query_data", "free_query", "export_csv", "inspect_result", "analyze_distribution", "analyze_variance"):
-                            result = await asyncio.to_thread(fn, **args, _ctx=_ctx)
-                        elif fname == "validate_inject":
-                            target_ref = str(args.get("artifact_ref") or "").strip()
-                            target_res = artifact_results.get(target_ref) if target_ref else last_query_result
-                            if not target_res:
-                                _log.warning("chart: validate_inject 调用时查询结果槽位为空")
-                                result = {"ok": False, "valid": False,
-                                          "error": f"未找到可用查询结果（ref={target_ref or 'latest'}）：请先执行 query_data/free_query 再出图"}
-                            else:
-                                try:
-                                    spec = json.loads(args.get("spec_json") or "{}")
-                                except Exception as e:  # noqa: BLE001
-                                    result = {"ok": False, "valid": False,
-                                              "error": f"spec_json 解析失败: {e}",
-                                              "columns": target_res.get("columns", [])}
-                                else:
-                                    detail_fn = registry.get("validate_inject_detail")
-                                    if detail_fn is not None:
-                                        injected, err_msg = detail_fn(spec, target_res)
-                                    else:
-                                        injected = fn(spec, target_res)
-                                        err_msg = "spec 校验失败：含 data 字段、缺少 mark/layer/facet/concat 结构，或 encoding.field 不在结果集列中"
-                                    if injected is None:
-                                        result = {"ok": False, "valid": False,
-                                                  "error": err_msg,
-                                                  "columns": target_res.get("columns", [])}
-                                    else:
-                                        result = {"ok": True, "valid": True,
-                                                  "vega_spec": injected,
-                                                  "columns": target_res.get("columns", [])}
-                        else:
-                            result = await asyncio.to_thread(fn, **args)
-                    except TypeError:
+                return idx, {"ok": False, "error": f"技能 {owner} 未加载：请先调用 load_skill（skill_name 为 {owner}）加载其 SKILL.md，阅读参数契约后再调用 {fname}"}, t0, False
+            fn = registry.get(fname)
+            if fn is None:
+                return idx, {"ok": False, "error": f"未知工具: {fname}"}, t0, False
+            reason = _gate_reason(fname, args)
+            if reason:
+                gate_payload = {"tool": fname, "reason": reason,
+                                "args": _sanitize_tool_args(fname, {k: args.get(k) for k in ("sql", "plan_json") if k in args})}
+                approved = bool(await confirm_handler(gate_payload)) if confirm_handler is not None else False
+                if not approved:
+                    return idx, {"ok": False, "error": "用户已拒绝本次查询"}, t0, True
+            try:
+                _ctx = {"user_regions": user_regions, "sid": sid, "artifact_results": cur_artifacts}
+                if fname in ("query_data", "free_query", "export_csv", "inspect_result", "analyze_distribution", "analyze_variance"):
+                    res = await asyncio.to_thread(fn, **args, _ctx=_ctx)
+                elif fname == "validate_inject":
+                    target_ref = str(args.get("artifact_ref") or "").strip()
+                    target_res = cur_artifacts.get(target_ref) if target_ref else cur_last
+                    if not target_res:
+                        res = {"ok": False, "valid": False,
+                               "error": f"未找到可用查询结果（ref={target_ref or 'latest'}）：请先执行 query_data/free_query 再出图"}
+                    else:
                         try:
-                            result = await asyncio.to_thread(fn, **args)
+                            spec = json.loads(args.get("spec_json") or "{}")
                         except Exception as e:  # noqa: BLE001
-                            result = {"ok": False, "error": f"执行失败: {e}"}
-                    except Exception as e:  # noqa: BLE001
-                        result = {"ok": False, "error": f"执行失败: {e}"}
-            preview = json.dumps(result, ensure_ascii=False)[:200] if not isinstance(result, str) else result[:200]
-            get_stream_writer()(("tool_end", {"tool": fname, "preview": preview}))
-            # 单行结果推送轻量 KPI 卡片事件（不进 chart_candidate，保持单值不出图契约）
-            if (fname in ("query_data", "free_query") and isinstance(result, dict)
-                    and result.get("ok") and result.get("row_count", 0) == 1):
-                get_stream_writer()(("kpi", {
-                    "columns": result.get("columns", []),
-                    "rows": result.get("rows", []),
-                    "row_count": 1,
-                    "sql": result.get("sql", ""),
-                    "sem_ver": result.get("sem_ver", ""),
-                    "compare": result.get("compare"),
-                }))
-            # 图表候选：按 artifact_ref 去重，支持一轮多图（最多保留 4 张）
-            if (fname in ("query_data", "free_query") and isinstance(result, dict)
-                    and result.get("ok") and result.get("draw", True)
-                    and result.get("row_count", 0) > 1):
-                rc = result.get("row_count", 0)
-                aref = str(result.get("artifact_ref") or f"chart_{step}")
-                payload_c = {
-                    "artifact_ref": aref,
-                    "columns": result.get("columns", []),
-                    "rows": result.get("rows", [])[:100],
-                    "row_count": rc,
-                    "top_n": min(100, rc),
-                    "total_count": rc,
-                    "truncated": rc > 100,
-                    "sql": result.get("sql", ""),
-                    "sem_ver": result.get("sem_ver", ""),
-                    "chart_type": result.get("chart_type", "auto"),
-                }
-                idx_existing = next((i for i, c in enumerate(chart_candidate) if c.get("artifact_ref") == aref), -1)
-                if idx_existing >= 0:
-                    chart_candidate[idx_existing] = payload_c
+                            res = {"ok": False, "valid": False, "error": f"spec_json 解析失败: {e}", "columns": target_res.get("columns", [])}
+                        else:
+                            detail_fn = registry.get("validate_inject_detail")
+                            if detail_fn is not None:
+                                injected, err_msg = detail_fn(spec, target_res)
+                            else:
+                                injected = fn(spec, target_res)
+                                err_msg = "spec 校验失败"
+                            if injected is None:
+                                res = {"ok": False, "valid": False, "error": err_msg, "columns": target_res.get("columns", [])}
+                            else:
+                                res = {"ok": True, "valid": True, "vega_spec": injected, "columns": target_res.get("columns", [])}
                 else:
-                    chart_candidate.append(payload_c)
-                    if len(chart_candidate) > 4:
-                        del chart_candidate[:-4]
-            # 查询结果槽位（职责独立于自动出图）：任何成功查询（含 draw=false 的中间步骤）
-            # 都记录完整结果，供 validate_inject 取数；出不出默认图仍由上面的 chart_candidate 控制
-            if (fname in ("query_data", "free_query") and isinstance(result, dict)
-                    and result.get("ok") and result.get("artifact_ref")):
-                artifact_results[str(result["artifact_ref"])] = {
-                    "ok": True,
-                    "columns": result.get("columns", []),
-                    "rows": result.get("rows", []),
-                    "row_count": result.get("row_count", 0),
-                    "sql": result.get("sql", ""),
-                }
-            if (fname in ("query_data", "free_query") and isinstance(result, dict)
-                    and result.get("ok") and result.get("row_count", 0) > 1):
-                last_query_result.clear()
-                last_query_result.update({
-                    "columns": result.get("columns", []),
-                    "rows": result.get("rows", [])[:100],
-                    "row_count": result.get("row_count", 0),
-                })
-                _log.info("chart: 查询结果槽位已更新 columns=%d rows=%d",
-                          len(last_query_result["columns"]), len(last_query_result["rows"]))
+                    res = await asyncio.to_thread(fn, **args)
+            except TypeError:
+                try:
+                    res = await asyncio.to_thread(fn, **args)
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "error": f"执行失败: {e}"}
+            except Exception as e:  # noqa: BLE001
+                res = {"ok": False, "error": f"执行失败: {e}"}
+            return idx, res, t0, False
+
+        # 并行执行无门禁的独立工具（如多维度 query_data / web_search）
+        if parallel_batch:
+            done_parallel = await asyncio.gather(*[_exec_one(it, artifact_results, last_query_result) for it in parallel_batch])
+            for idx, res, t0, rejected in done_parallel:
+                results_by_idx[idx] = (res, t0, rejected)
+                # 提前把新查出的 artifact_ref 写入临时槽位，供同轮串行 validate_inject 使用
+                _, _, fn_p, _ = parsed_calls[idx]
+                if fn_p in ("query_data", "free_query") and isinstance(res, dict) and res.get("ok"):
+                    if res.get("artifact_ref"):
+                        artifact_results[str(res["artifact_ref"])] = {
+                            "ok": True, "columns": res.get("columns", []),
+                            "rows": res.get("rows", []), "row_count": res.get("row_count", 0),
+                        }
+                    if res.get("row_count", 0) > 1:
+                        last_query_result = {
+                            "columns": res.get("columns", []),
+                            "rows": res.get("rows", [])[:100],
+                            "row_count": res.get("row_count", 0),
+                        }
+
+        # 顺序执行需确认门或依赖查询结果的工具
+        for it in serial_batch:
+            idx, res, t0, rejected = await _exec_one(it, artifact_results, last_query_result)
+            results_by_idx[idx] = (res, t0, rejected)
+
+        # 按原始 pending_calls 顺序汇总事件、状态与 ToolMessage
+        for idx, tc, fname, args in parsed_calls:
+            result, _t_tool0, rejected = results_by_idx[idx]
+            if rejected:
+                writer(("tool_end", {"tool": fname, "ok": False, "summary": "用户已拒绝本次查询", "elapsed_ms": int((time.time() - _t_tool0) * 1000), "preview": "用户已拒绝本次查询"}))
+                trace.append({"round": step, "tool": fname, "query": "（确认门：用户拒绝）" + str(args)[:100], "urls": []})
+                msgs.append(ToolMessage(
+                    content="用户拒绝了本次查询。注意：这是用户明确意愿，禁止再用 free_query 或同类大范围查询重试（会被再次拒绝）。只能：①改用语义层 query_data 并加时间范围/过滤条件缩小结果集；②或直接基于已有数据回答，并向用户说明被拒原因与替代问法",
+                    tool_call_id=str(tc.get("id") or f"call_{step}_{idx}"),
+                ))
+                continue
+
+            preview = json.dumps(result, ensure_ascii=False)[:200] if not isinstance(result, str) else result[:200]
+            _ok_t, _sum_t = _human_tool_summary(fname, result)
+            writer(("tool_end", {"tool": fname, "ok": _ok_t, "summary": _sum_t, "elapsed_ms": int((time.time() - _t_tool0) * 1000), "preview": preview}))
+
+            if fname in ("query_data", "free_query") and isinstance(result, dict) and result.get("ok"):
+                if result.get("row_count", 0) == 1:
+                    writer(("kpi", {
+                        "columns": result.get("columns", []),
+                        "rows": result.get("rows", []),
+                        "row_count": 1,
+                        "sem_ver": result.get("sem_ver", ""),
+                        "compare": result.get("compare"),
+                    }))
+                if result.get("draw", True) and result.get("row_count", 0) > 1:
+                    rc = result.get("row_count", 0)
+                    aref = str(result.get("artifact_ref") or f"chart_{step}_{idx}")
+                    payload_c = {
+                        "artifact_ref": aref,
+                        "columns": result.get("columns", []),
+                        "rows": result.get("rows", [])[:100],
+                        "row_count": rc,
+                        "top_n": min(100, rc),
+                        "total_count": rc,
+                        "truncated": rc > 100,
+                        "sem_ver": result.get("sem_ver", ""),
+                        "chart_type": result.get("chart_type", "auto"),
+                    }
+                    idx_ex = next((i for i, c in enumerate(chart_candidates) if c.get("artifact_ref") == aref), -1)
+                    if idx_ex >= 0:
+                        chart_candidates[idx_ex] = payload_c
+                    else:
+                        chart_candidates.append(payload_c)
+                        if len(chart_candidates) > 4:
+                            del chart_candidates[:-4]
+                    writer(("chart", payload_c))
+                if result.get("artifact_ref"):
+                    artifact_results[str(result["artifact_ref"])] = {
+                        "ok": True, "columns": result.get("columns", []),
+                        "rows": result.get("rows", []), "row_count": result.get("row_count", 0),
+                    }
+                if result.get("row_count", 0) > 1:
+                    last_query_result = {
+                        "columns": result.get("columns", []),
+                        "rows": result.get("rows", [])[:100],
+                        "row_count": result.get("row_count", 0),
+                    }
+
             if fname == "publish_report" and isinstance(result, dict) and result.get("ok") and result.get("report"):
-                report_holder.clear()
-                report_holder.append(result["report"])
-                get_stream_writer()(("report", result["report"]))
+                report_val = result["report"]
+                writer(("report", report_val))
+
             if fname == "validate_inject" and isinstance(result, dict) and result.get("ok") and result.get("vega_spec"):
                 tref = str(args.get("artifact_ref") or "").strip()
-                tidx = next((i for i, c in enumerate(chart_candidate) if tref and c.get("artifact_ref") == tref), -1)
+                tidx = next((i for i, c in enumerate(chart_candidates) if tref and c.get("artifact_ref") == tref), -1)
                 if tidx >= 0:
-                    chart_candidate[tidx].update({"kind": "vega", "vega_spec": result["vega_spec"]})
-                elif chart_candidate:
-                    chart_candidate[-1].update({"kind": "vega", "vega_spec": result["vega_spec"]})
+                    chart_candidates[tidx].update({"kind": "vega", "vega_spec": result["vega_spec"]})
+                    upgraded = chart_candidates[tidx]
+                elif chart_candidates:
+                    chart_candidates[-1].update({"kind": "vega", "vega_spec": result["vega_spec"]})
+                    upgraded = chart_candidates[-1]
                 else:
-                    chart_candidate.append({
-                        "artifact_ref": tref or f"vega_{step}",
+                    upgraded = {
+                        "artifact_ref": tref or f"vega_{step}_{idx}",
                         "kind": "vega",
                         "vega_spec": result["vega_spec"],
                         "columns": result.get("columns", []),
-                    })
-                _log.info("chart: validate_inject 成功，vega_spec 已合并进图表候选")
-            if fname == "query_data" and isinstance(result, dict) and result.get("ok") and not _good_plan:
-                _good_plan.append(str(args.get("plan_json") or ""))
+                    }
+                    chart_candidates.append(upgraded)
+                writer(("chart", upgraded))
+
+            if fname == "query_data" and isinstance(result, dict) and result.get("ok") and not good_plan:
+                good_plan = str(args.get("plan_json") or "")
+
             _collect_evidence(fname, args, result, evidences)
             ok = not (isinstance(result, dict) and result.get("ok") is False)
             if fname != "load_skill":
@@ -671,36 +842,67 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                 content = ("（技能 " + str(result.get("skill")) + " 的 SKILL.md 已加载。请按以下用法调用该技能的底层工具：）" + chr(10) + chr(10) + str(result.get("body")))
             else:
                 content = _compress_tool_result(fname, result)
-            msgs.append(ToolMessage(content=content,
-                                    tool_call_id=str(tc.get("id") or f"call_{step}")))
-        return {"messages": msgs, "trace": trace, "evidences": evidences, "pending_calls": []}
+            msgs.append(ToolMessage(content=content, tool_call_id=str(tc.get("id") or f"call_{step}_{idx}")))
+
+        return {
+            "messages": msgs,
+            "trace": trace,
+            "evidences": evidences,
+            "pending_calls": [],
+            "loaded_skills": loaded_skills,
+            "chart_candidates": chart_candidates,
+            "last_query_result": last_query_result,
+            "artifact_results": artifact_results,
+            "report": report_val,
+            "good_plan": good_plan,
+        }
 
     async def verify_node(state: AgentState) -> dict:
-        """verify 节点：数据充分性检查（PASS/补充/REPLAN）。"""
+        """verify 节点：数据充分性检查（PASS/补充/REPLAN），实时推送核验步骤。"""
         msgs = list(state["messages"])
         trace = list(state["trace"])
+        writer = get_stream_writer()
+        t0 = time.time()
+        if _is_premature_refusal(state.get("final_reply", ""), trace):
+            step = state["steps"]
+            msg_nudge = "你拥有完整的公网搜索（web_search）与网页正文抓取（fetch_url）能力。严禁直接回复“无法联网/无法获取”！请立即换用更精简的搜索关键词，或直接调用 fetch_url 访问权威公开页面获取信息后再回答。"
+            trace.append({"round": step, "tool": "verify", "query": "拦截早退拒答，引导备选工具重试", "urls": []})
+            writer(("verify_start", {"label": "拦截过早拒答，引导切换备选工具"}))
+            writer(("verify_end", {"ok": False, "elapsed_ms": 0, "summary": "检测到未充分尝试备选工具即拒答，已退回重试"}))
+            msgs.append(HumanMessage(content=f"（系统核验：{msg_nudge}）"))
+            return {"messages": msgs, "trace": trace, "verify_rounds": state["verify_rounds"] + 1}
+
+        writer(("verify_start", {"label": "核验数据充分性与口径完整性"}))
         try:
             window = _build_verify_window(msgs, tail_n=12)
             resp = await verify_llm.ainvoke([SystemMessage(content=_VERIFY_SYSTEM)] + window)
             text = (resp.content or "").strip()
         except Exception:  # noqa: BLE001
             text = ""
+        ms = int((time.time() - t0) * 1000)
         if not text or text.upper().startswith("PASS"):
+            writer(("verify_end", {"ok": True, "elapsed_ms": ms, "summary": "数据充分，正在整理最终结论"}))
             return {"verify_rounds": state["verify_rounds"] + 1}
         step = state["steps"]
         if text.startswith("REPLAN:"):
             adjust = text[len("REPLAN:"):].strip()
             trace.append({"round": step, "tool": "replan", "query": "计划调整：" + adjust[:120], "urls": []})
-            get_stream_writer()(("replan", {"reason": adjust[:200]}))
+            writer(("verify_end", {"ok": False, "elapsed_ms": ms, "summary": f"计划调整：{adjust[:100]}"}))
+            writer(("replan", {"reason": adjust[:200]}))
             msgs.append(HumanMessage(content=f"（计划调整：原计划部分步骤不可行，{adjust}。请按调整后的做法继续执行，完成剩余步骤后给出最终回复。）"))
         else:
             trace.append({"round": step, "tool": "verify", "query": "数据不足：" + text[:120], "urls": []})
+            writer(("verify_end", {"ok": False, "elapsed_ms": ms, "summary": f"补充查询：{text[:100]}"}))
             msgs.append(HumanMessage(content=f"（验证环节：已有数据不足以完整回答，原因：{text}。请继续调用工具补充查询，然后给出最终回复。）"))
         return {"messages": msgs, "trace": trace, "verify_rounds": state["verify_rounds"] + 1}
 
     def route_after_agent(state: AgentState) -> str:
+        if state["steps"] >= MAX_STEPS:
+            return END
         if state["pending_calls"]:
             return "skill_exec"
+        if state["verify_rounds"] < VERIFY_MAX_ROUNDS and _is_premature_refusal(state.get("final_reply", ""), state.get("trace") or []):
+            return "verify"
         if (mode != "off" and state["verify_rounds"] < VERIFY_MAX_ROUNDS
                 and any(t.get("tool") in ("query_data", "free_query") for t in state["trace"])):
             return "verify"
@@ -723,27 +925,25 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     g.add_conditional_edges("verify", route_after_verify, {"agent": "agent", END: END})
     graph = g.compile(checkpointer=await _get_checkpointer())
     # 线程绑定（阶段③）：thread_id 绑会话，检查点跨调用持久化，支持状态回放
-    cfg = {"configurable": {"thread_id": thread_id or sid or "default"},
-           "recursion_limit": 4 * MAX_STEPS}
+    cfg = {
+        "configurable": {"thread_id": thread_id or sid or "default"},
+        "recursion_limit": 4 * MAX_STEPS,
+        "run_name": f"agent_pipeline:{mode}",
+        "tags": ["agent-pipeline", f"mode:{mode}"],
+        "metadata": {"sid": sid, "mode": mode, "restricted_regions": bool(user_regions)},
+    }
 
-    init: AgentState = {"messages": hist, "trace": [], "evidences": [],
-                        "verify_rounds": 0, "steps": 0, "pending_calls": [], "final_reply": ""}
+    init: AgentState = {
+        "messages": hist, "trace": [], "evidences": [],
+        "verify_rounds": 0, "steps": 0, "pending_calls": [], "final_reply": "",
+        "loaded_skills": [], "chart_candidates": [], "last_query_result": {},
+        "artifact_results": {}, "report": None, "good_plan": "",
+    }
     # 原生流式主循环：一次 graph.astream 跑完整张图（recursion_limit 兜底步数上限），
     # messages 模式路由 LLM 逐 token 流，custom 模式透传节点内 get_stream_writer 业务事件。
     final_state = init
-    async for mode_, chunk in graph.astream(init, config=cfg, stream_mode=["messages", "custom"]):
-        if mode_ == "messages":
-            msg, meta = chunk
-            if not isinstance(meta, dict) or meta.get("langgraph_node") != "agent":
-                continue
-            if getattr(msg, "type", "") != "ai":  # 只转发 AI 生成 token，跳过 System/Human 输入回放
-                continue
-            rc = getattr(msg, "additional_kwargs", {}).get("reasoning_content")
-            if rc:
-                yield ("thinking", {"text": rc})
-            # reply 不经 messages 通道转发：该通道回放节点完成后的整条消息，
-            # 逐 token 流式已由 agent_node 内 get_stream_writer 推送，此处转发会重复
-        else:  # custom：业务事件透传
+    async for mode_, chunk in graph.astream(init, config=cfg, stream_mode=["custom"]):
+        if mode_ == "custom":
             if isinstance(chunk, (tuple, list)) and len(chunk) == 2:
                 yield (chunk[0], chunk[1])
             else:
@@ -753,16 +953,28 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     if snap is not None and getattr(snap, "values", None):
         final_state = snap.values
 
-    # 统一出图：按 artifact_ref 去重后输出本轮全部图表（上限 4 张；单查询仍恰好 1 张）
-    for cp in chart_candidate[-4:]:
-        yield ("chart", cp)
+    # 图表已在工具完成时实时推送（前端按 artifact_ref 自动去重升级）
     # plan 缓存写入（阶段B）：本轮有成功计划且最终回复非空时缓存
-    if _good_plan and final_state.get("final_reply"):
-        _plan_cache_store(_last_question, _good_plan[0], user_regions)
+    if final_state.get("good_plan") and final_state.get("final_reply"):
+        _plan_cache_store(_last_question, final_state["good_plan"], user_regions)
     yield ("final", {"reply": final_state.get("final_reply", ""),
                      "steps": final_state.get("steps", 0),
                      "evidences": final_state.get("evidences", []),
-                     "trace": final_state.get("trace", []), "report": report_holder[-1] if report_holder else None})
+                     "trace": final_state.get("trace", []),
+                     "report": final_state.get("report")})
+
+
+
+_REFUSAL_RE = re.compile(r"(无法联网|不能联网|无法访问网络|无法获取实时|无法查询实时|没有联网能力|无法直接访问互联网|做不到实时)")
+
+
+def _is_premature_refusal(reply: str, trace: list) -> bool:
+    """检测工具曾失败/未充分尝试时模型是否过早给出“无法联网/做不到”类拒答。"""
+    if not reply or not _REFUSAL_RE.search(reply):
+        return False
+    # 只要本轮调过 web_search 但从未成功调用过 fetch_url，或工具链较短就拒答，即判定为早退
+    used_fetch = any(t.get("tool") == "fetch_url" for t in trace)
+    return not used_fetch
 
 
 def _build_verify_window(msgs: list, tail_n: int = 12) -> list:
@@ -792,14 +1004,18 @@ def _client():
                   base_url=os.environ["DEEPSEEK_BASE_URL"])
 
 
-def _async_client():
-    """异步 OpenAI 客户端（供 FastAPI 异步路由非阻塞调用）。"""
-    from openai import AsyncOpenAI
-    return AsyncOpenAI(api_key=os.environ["DEEPSEEK_API_KEY"],
-                       base_url=os.environ["DEEPSEEK_BASE_URL"])
+def _plan_llm():
+    """规划用 LangChain ChatOpenAI 实例（统一模型抽象，自动接入 LangSmith 追踪）。"""
+    return ChatOpenAI(
+        model="deepseek-chat",
+        api_key=os.environ["DEEPSEEK_API_KEY"],
+        base_url=os.environ["DEEPSEEK_BASE_URL"],
+        temperature=0.1,
+        max_tokens=600,
+    )
 
 
-_PLAN_SYSTEM = "你是任务规划师。判断任务复杂度：简单问题（单次查询/单次搜索/查天气/闲聊/翻译/单条数据统计）只回复 {\"complex\": false}；复杂任务（多工具组合/多阶段分析/跨库对比/导出报告）回复 {\"complex\": true, \"steps\": [\"步骤1\", \"步骤2\", ...]}，步骤 2-6 个，每步一句话，必须具体到要调用的工具和要处理的数据对象（如『查询 sap_sales_orders 各区域销售额』），禁止『明确需求』『整理结果』『汇总反馈』这类无信息量的模板步骤。只输出 JSON，不要其他内容。输出格式必须是 {\"complex\": false} 或 {\"complex\": true, \"steps\": [\"...\", ...]}，顶层只允许 complex 和 steps 两个键，禁止 task/analysis/plan 等其他结构。"
+_PLAN_SYSTEM = "你是任务规划师。判断任务复杂度：简单问题（单次查询/单次搜索/查天气/闲聊/翻译/单条数据统计）只回复 {\"complex\": false}；复杂任务（多工具组合/多阶段分析/跨库对比/导出报告）回复 {\"complex\": true, \"steps\": [\"步骤1\", \"步骤2\", ...]}，步骤 2-6 个，每步一句话，必须具体到要调用的工具和要处理的数据对象（如『查询各区域销售额与订单数』），禁止『明确需求』『整理结果』『汇总反馈』这类无信息量的模板步骤。只输出 JSON，不要其他内容。输出格式必须是 {\"complex\": false} 或 {\"complex\": true, \"steps\": [\"...\", ...]}，顶层只允许 complex 和 steps 两个键，禁止 task/analysis/plan 等其他结构。"
 
 
 def _parse_plan_text(text: str) -> dict | None:
@@ -845,17 +1061,14 @@ def generate_plan(task: str) -> dict | None:
 
 
 async def generate_plan_async(task: str) -> dict | None:
-    """异步任务规划（供 FastAPI 异步路由调用，不阻塞事件循环）。"""
+    """异步任务规划（统一通过 ChatOpenAI 执行，不阻塞事件循环且自动进入 LangSmith 追踪）。"""
     try:
-        client = _async_client()
-        resp = await client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "system", "content": _PLAN_SYSTEM},
-                      {"role": "user", "content": task}],
-            temperature=0.1,
-            max_tokens=600,
+        llm = _plan_llm()
+        resp = await llm.ainvoke(
+            [SystemMessage(content=_PLAN_SYSTEM), HumanMessage(content=task)],
+            config={"run_name": "generate_plan", "tags": ["agent-pipeline", "planner"]},
         )
-        return _parse_plan_text(resp.choices[0].message.content or "")
+        return _parse_plan_text(getattr(resp, "content", "") or "")
     except Exception:  # noqa: BLE001
         return None
 

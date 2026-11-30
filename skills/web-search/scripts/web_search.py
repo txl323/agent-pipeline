@@ -140,6 +140,17 @@ def web_search(query: str, max_results: int = 5) -> list[dict] | dict:
         resp.raise_for_status()
         page = resp.text
         results: list[dict] = []
+        # 通用提取顶部精选/答案卡片（b_ans：覆盖天气、汇率、百科、计算等各类直出卡片）
+        for ans in re.findall(r'<li class="b_ans[^"]*"[\s\S]*?</li>', page)[:2]:
+            clean_ans = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", ans, flags=re.I)
+            clean_ans = re.sub(r"<[^>]+>", " ", clean_ans)
+            clean_ans = re.sub(r"\s+", " ", html_mod.unescape(clean_ans)).strip()
+            if len(clean_ans) >= 12:
+                results.append({
+                    "title": "搜索引擎精选摘要卡片",
+                    "url": f"https://cn.bing.com/search?q={query}",
+                    "snippet": clean_ans[:300],
+                })
         for block in re.findall(r'<li class="b_algo"[\s\S]*?</li>', page)[:max_results]:
             m = re.search(r'<h2><a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a></h2>', block)
             if not m:

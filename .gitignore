@@ -1,12 +1,26 @@
+# Secrets & local env
 .env
-venv/
+.env.local
+.env.*.local
+
+# Python
 __pycache__/
-*.pyc
-logs/
-sessions/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime artifacts & exports
+exports/
+*.db
+*.sqlite
+*.sqlite3
+semantic/backup/
 semantic/proposals/
 semantic/schema_snapshot.json
-semantic/audit.log
-semantic/backup/
-exports/
-.pytest_cache/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

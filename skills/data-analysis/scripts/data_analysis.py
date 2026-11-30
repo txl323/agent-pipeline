@@ -201,3 +201,48 @@ def analyze_variance(current_ref: str, previous_ref: str, dim_col: str = "",
         "top_positive_drivers": pos,
         "top_negative_drags": neg,
     }
+
+
+def analyze_price_volume(current_amount: float, current_qty: float,
+                         previous_amount: float, previous_qty: float) -> dict:
+    """量价双因素拆分（金额 = 数量 × 均价，100% 闭合拆解）：
+    - 量变影响（Volume Effect） = (Q1 - Q0) × P0
+    - 价变影响（Price Effect）  = (P1 - P0) × Q1
+    满足：量变影响 + 价变影响 == 本期金额 - 上期金额。
+    """
+    try:
+        a1, q1 = float(current_amount), float(current_qty)
+        a0, q0 = float(previous_amount), float(previous_qty)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "金额与数量必须为数值"}
+    if q1 <= 0 or q0 <= 0:
+        return {"ok": False, "error": "两期数量必须大于 0 才能进行量价拆分"}
+
+    p1 = a1 / q1
+    p0 = a0 / q0
+    delta_a = a1 - a0
+    vol_eff = (q1 - q0) * p0
+    price_eff = (p1 - p0) * q1
+
+    def _pct(num: float, den: float) -> float | None:
+        return round(num / den * 100, 2) if den else None
+
+    return {
+        "ok": True,
+        "current_amount": round(a1, 2),
+        "previous_amount": round(a0, 2),
+        "amount_delta": round(delta_a, 2),
+        "amount_growth_pct": _pct(delta_a, a0),
+        "current_qty": round(q1, 2),
+        "previous_qty": round(q0, 2),
+        "qty_growth_pct": _pct(q1 - q0, q0),
+        "current_avg_price": round(p1, 2),
+        "previous_avg_price": round(p0, 2),
+        "avg_price_growth_pct": _pct(p1 - p0, p0),
+        "volume_effect": round(vol_eff, 2),
+        "volume_contrib_pct": _pct(vol_eff, delta_a),
+        "price_effect": round(price_eff, 2),
+        "price_contrib_pct": _pct(price_eff, delta_a),
+        "driver": "销量驱动为主" if abs(vol_eff) >= abs(price_eff) else "均价驱动为主",
+        "formula": "量变影响=(Q1-Q0)×P0，价变影响=(P1-P0)×Q1，两者之和严格等于总金额变化",
+    }

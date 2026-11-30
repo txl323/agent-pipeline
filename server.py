@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
+import hmac
+import logging
 import json
 import os
 import secrets
@@ -17,7 +20,7 @@ import uuid
 
 import pymysql
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -26,7 +29,16 @@ from agent_lg import SYSTEM_PROMPT, run_agent_stream, list_state_history
 
 load_dotenv()
 
-app = FastAPI(title="Agent Pipeline")
+_log = logging.getLogger("server")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    init_tables()
+    yield
+
+
+app = FastAPI(title="Agent Pipeline", lifespan=_lifespan)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 app.mount("/vendor", StaticFiles(directory=os.path.join(BASE_DIR, "web", "vendor")), name="vendor")
@@ -72,13 +84,32 @@ class LoginRequest(BaseModel):
     password: str = ""
 
 
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_LOGIN_WINDOW_S = 300
+_LOGIN_MAX_FAILS = 10
+
+
+def _check_login_rate(client_ip: str) -> None:
+    now = time.time()
+    recent = [t for t in _LOGIN_FAILS.get(client_ip, []) if now - t < _LOGIN_WINDOW_S]
+    _LOGIN_FAILS[client_ip] = recent
+    if len(recent) >= _LOGIN_MAX_FAILS:
+        raise HTTPException(429, "登录尝试过于频繁，请 5 分钟后再试")
+
+
 @app.post("/api/login")
-def login(req: LoginRequest) -> dict:
+def login(req: LoginRequest, request: Request) -> dict:
     if not (_AUTH_USER and _AUTH_PASS_HASH):
         return {"ok": True, "token": "", "expires_in": 0}
+    client_ip = (request.client.host if request.client else "unknown")
+    _check_login_rate(client_ip)
     pass_hash = hashlib.sha256(("agent-lg:" + req.password).encode()).hexdigest()
-    if req.username != _AUTH_USER or pass_hash != _AUTH_PASS_HASH:
+    ok_user = hmac.compare_digest(req.username, _AUTH_USER)
+    ok_pass = hmac.compare_digest(pass_hash, _AUTH_PASS_HASH)
+    if not (ok_user and ok_pass):
+        _LOGIN_FAILS.setdefault(client_ip, []).append(time.time())
         raise HTTPException(401, "用户名或密码错误")
+    _LOGIN_FAILS.pop(client_ip, None)
     token = secrets.token_hex(16)
     _TOKENS[token] = {
         "expire": time.time() + _TOKEN_TTL,
@@ -196,13 +227,8 @@ def init_tables() -> None:
             )
     try:
         db_execute(op)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-@app.on_event("startup")
-def _on_startup() -> None:
-    init_tables()
+    except Exception as e:  # noqa: BLE001
+        _log.warning('server ignored error: %s', e)
 
 
 def append_messages(sid: str, messages: list[dict]) -> None:
@@ -445,12 +471,44 @@ def download_export(filename: str) -> FileResponse:
     return FileResponse(path, filename=safe_name, media_type="text/csv; charset=utf-8")
 
 
+@app.get("/healthz")
+def healthz() -> dict:
+    """服务健康检查：联动检测 MySQL 与 datasvc 连通性。"""
+    db_ok = False
+    try:
+        def _ping(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        db_execute(_ping)
+        db_ok = True
+    except Exception as e:  # noqa: BLE001
+        _log.warning("healthz db check failed: %s", e)
+
+    datasvc_ok = False
+    try:
+        import httpx
+        durl = os.environ.get("DATASVC_URL", "http://127.0.0.1:8005")
+        r = httpx.get(f"{durl}/healthz", timeout=3.0)
+        datasvc_ok = r.status_code == 200 and bool(r.json().get("ok"))
+    except Exception as e:  # noqa: BLE001
+        _log.warning("healthz datasvc check failed: %s", e)
+
+    return {"ok": db_ok and datasvc_ok, "service": "server", "db": db_ok, "datasvc": datasvc_ok}
+
+
 @app.get("/")
 def index() -> FileResponse:
     path = os.path.join(BASE_DIR, "web", "index.html")
     if not os.path.exists(path):
         raise HTTPException(404, "index.html missing")
     return FileResponse(path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+@app.get("/api/semantic/labels", dependencies=[Depends(_require_auth)])
+def get_semantic_labels() -> dict:
+    """返回语义层字段中文名映射（仅含展示标签，绝不暴露任何物理库表与 SQL）。"""
+    import nlsql
+    return {"version": nlsql.semantic_version(), "labels": nlsql.semantic_labels()}
 
 
 @app.get("/api/conversations", dependencies=[Depends(_require_auth)])
@@ -538,8 +596,8 @@ async def run_sql(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> 
                     {k: result.get(k) for k in ("ok", "error", "sql", "row_count", "elapsed_ms")},
                     ensure_ascii=False)},
             ])
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            _log.warning('server ignored error: %s', e)
     return result
 
 
@@ -565,7 +623,7 @@ async def history(sid: str) -> dict:
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> StreamingResponse:
+async def chat(req: ChatRequest, request: Request, auth_ctx: dict = Depends(_require_auth)) -> StreamingResponse:
     sid = req.session_id
     data = load_session(sid) if sid else None
     if data is None:
@@ -577,7 +635,7 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
     data["messages"].append({"role": "user", "content": req.message})
     # 送入模型的消息剥离图表/报告标记，避免污染上下文
     messages = [
-        {"role": m["role"], "content": (m["content"] or "").split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()}
+        {"role": m["role"], "content": (m["content"] or "").split("<!--THINK:")[0].split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()}
         for m in data["messages"]
     ]
 
@@ -616,6 +674,7 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
         # 图表与 KPI 持久化：捕获 chart/kpi 事件，随回复一起落库
         charts: list[dict] = []
         kpis: list[dict] = []
+        think_log: list[dict] = []
         # 报告持久化：捕获 report 事件，随回复一起落库
         report: dict | None = None
 
@@ -650,6 +709,30 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
                     charts.append(data)
                 elif ev == "kpi":
                     kpis.append(data)
+                elif ev == "thinking":
+                    txt = str(data.get("text") or "")
+                    if txt:
+                        if think_log and think_log[-1].get("type") == "thought":
+                            if len(think_log[-1]["text"]) < 2000:
+                                think_log[-1]["text"] += txt
+                        else:
+                            think_log.append({"type": "thought", "text": txt[:2000]})
+                elif ev in ("tool_start", "verify_start"):
+                    think_log.append({
+                        "type": "step",
+                        "label": data.get("label") or data.get("tool") or "执行步骤",
+                        "ok": True,
+                        "summary": "",
+                        "elapsed_ms": None,
+                    })
+                elif ev in ("tool_end", "verify_end"):
+                    for item in reversed(think_log):
+                        if item.get("type") == "step" and not item.get("done"):
+                            item["ok"] = data.get("ok") is not False
+                            item["summary"] = str(data.get("summary") or "")[:140]
+                            item["elapsed_ms"] = data.get("elapsed_ms")
+                            item["done"] = True
+                            break
                 elif ev == "report":
                     report = data
                 if plan_id and ev == "tool_start":
@@ -667,17 +750,37 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
                     queue.put_nowait((ev, data))
 
         producer_task = asyncio.create_task(_producer())
-
-        while True:
-            try:
-                ev, payload = await asyncio.wait_for(queue.get(), timeout=0.15)
-            except asyncio.TimeoutError:
-                if producer_task.done():
+        disconnected = False
+        try:
+            while True:
+                if await request.is_disconnected():
+                    disconnected = True
+                    producer_task.cancel()
+                    _log.info("SSE client disconnected, cancelled producer_task (sid=%s)", sid)
                     break
-                continue
-            yield emit(ev, payload)
+                try:
+                    ev, payload = await asyncio.wait_for(queue.get(), timeout=0.15)
+                except asyncio.TimeoutError:
+                    if producer_task.done():
+                        break
+                    continue
+                yield emit(ev, payload)
 
-        await producer_task
+            if not disconnected:
+                await producer_task
+        except asyncio.CancelledError:
+            disconnected = True
+            producer_task.cancel()
+            raise
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        if disconnected or not final_result:
+            return
         # 计划收尾：工具调用轮次未必覆盖全部步骤，回复完成即计划完成，补发 100% 进度
         if plan_id:
             yield emit("plan_progress", {"step": plan_total, "total": plan_total, "progress": 100})
@@ -687,7 +790,9 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
         sources = verify_reply_sources(sid, final_result["reply"])
 
         reply_content = final_result["reply"]
-        # 多图与 KPI 落库（最多保留 4 张图与 4 张 KPI 卡）
+        # 思考时间线、多图与 KPI 落库
+        if think_log:
+            reply_content += "\n<!--THINK:" + json.dumps(think_log[:20], ensure_ascii=False) + "-->"
         for kp in kpis[-4:]:
             reply_content += "\n<!--KPI:" + json.dumps(kp, ensure_ascii=False) + "-->"
         for cp in charts[-4:]:
@@ -713,8 +818,8 @@ async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> Str
                 awaiting = "【待确认】" in reply_text[-30:]
                 if final_result["steps"] > 1 and not awaiting:
                     update_plan_progress(plan_id, 100, "done")
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                _log.warning('server ignored error: %s', e)
         yield emit("end", {"steps": final_result["steps"]})
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")

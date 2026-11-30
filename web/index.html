@@ -8,7 +8,6 @@
 <script src="/vendor/vega.min.js"></script>
 <script src="/vendor/vega-lite.min.js"></script>
 <script src="/vendor/vega-embed.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   :root {
@@ -194,6 +193,106 @@
   #send:disabled { background: #aab6f5; cursor: not-allowed; }
   .empty-hint { max-width: 780px; margin: 15vh auto 0; text-align: center; color: var(--text-dim); }
   .empty-hint .big { font-size: 20px; margin-bottom: 10px; color: var(--text-sub); }
+
+  /* ---- 左右分栏画布工作台（Split-Screen Canvas） ---- */
+  #workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+  #chatPane { flex: 1; display: flex; flex-direction: column; min-width: 0; transition: flex .2s ease; }
+  #canvasPane { width: 0; overflow: hidden; border-left: 0 solid var(--border); background: var(--panel);
+                display: flex; flex-direction: column; transition: width .22s ease; flex-shrink: 0; }
+  #canvasPane.open { width: 48%; min-width: 420px; border-left-width: 1px; }
+  #canvasPane.wide { width: 66%; min-width: 520px; border-left-width: 1px; }
+  .canvas-head { padding: 10px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center;
+                 justify-content: space-between; gap: 10px; background: var(--header-bg); flex-shrink: 0; }
+  .canvas-title { font-size: 13.5px; font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 8px; }
+  .canvas-badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: rgba(74,108,247,.12); color: var(--primary); font-weight: 500; }
+  .canvas-tabs { display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid var(--border); background: var(--panel); flex-shrink: 0; overflow-x: auto; }
+  .canvas-tab { border: none; background: transparent; color: var(--text-sub); font-size: 12.5px; padding: 7px 12px;
+                cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; transition: all .15s; }
+  .canvas-tab:hover { color: var(--text); }
+  .canvas-tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+  .canvas-items { display: flex; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--hover-bg); overflow-x: auto; flex-shrink: 0; }
+  .canvas-pill { border: 1px solid var(--border-2); background: var(--panel); color: var(--text-sub); border-radius: 999px;
+                 font-size: 11.5px; padding: 3px 10px; cursor: pointer; white-space: nowrap; }
+  .canvas-pill.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .canvas-body { flex: 1; overflow-y: auto; padding: 16px; }
+  .canvas-body .chart { width: 100%; height: 360px; min-height: 300px; }
+  .canvas-search { width: 100%; max-width: 260px; padding: 5px 10px; border: 1px solid var(--border-2); border-radius: 8px;
+                   background: var(--bg); color: var(--text); font-size: 12px; margin-bottom: 8px; outline: none; }
+  .canvas-search:focus { border-color: var(--primary); }
+  .canvas-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px;
+                    margin-top: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel);
+                    cursor: pointer; box-shadow: var(--shadow); transition: border-color .15s, transform .1s; }
+  .canvas-trigger:hover { border-color: var(--primary); }
+  .canvas-trigger .ct-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .canvas-trigger .ct-icon { width: 32px; height: 32px; border-radius: 8px; background: rgba(74,108,247,.12); color: var(--primary);
+                             display: inline-flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; }
+  .canvas-trigger .ct-name { font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .canvas-trigger .ct-meta { font-size: 11.5px; color: var(--text-dim); margin-top: 1px; }
+  .canvas-trigger .ct-open { font-size: 12px; color: var(--primary); font-weight: 500; flex-shrink: 0; }
+  /* ---- 推荐追问芯片 ---- */
+  .sugg-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .sugg-chip { border: 1px solid var(--border-2); background: var(--panel); color: var(--text-sub); border-radius: 999px;
+               padding: 5px 12px; font-size: 12px; cursor: pointer; transition: all .15s; text-align: left; }
+  .sugg-chip:hover { border-color: var(--primary); color: var(--primary); background: rgba(74,108,247,.06); }
+  /* ---- 升级 Markdown 排版 ---- */
+  .msg-ai blockquote { border-left: 3px solid var(--primary); padding: 4px 12px; margin: 8px 0; color: var(--text-sub); background: var(--hover-bg); border-radius: 0 8px 8px 0; }
+  .msg-ai h2, .msg-ai h3 { border-bottom: 1px solid var(--border); padding-bottom: 4px; margin: 14px 0 8px; }
+  .msg-ai table { border-radius: 8px; overflow: hidden; }
+  @media (max-width: 980px) {
+    #canvasPane.open, #canvasPane.wide { position: fixed; inset: 48px 0 0 0; width: 100%; min-width: 0; z-index: 30; }
+  }
+
+
+  /* ---- 规范化思考与执行时间线（Interleaved Thinking Timeline） ---- */
+  .think-box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+               margin-bottom: 10px; overflow: hidden; box-shadow: var(--shadow); }
+  .think-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                padding: 9px 14px; cursor: pointer; user-select: none; font-size: 13px; color: var(--text-sub); }
+  .think-head:hover { background: var(--hover-bg); }
+  .think-head-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .think-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary); flex-shrink: 0; }
+  .think-box.running .think-dot { animation: pulse-dot 1.2s infinite ease-in-out; }
+  .think-box.done .think-dot { background: #10b981; animation: none; }
+  @keyframes pulse-dot { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.75); } }
+  .think-status { font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .think-meta { font-size: 11.5px; color: var(--text-dim); flex-shrink: 0; display: flex; align-items: center; gap: 6px; }
+  .think-chev { transition: transform .2s; font-size: 10px; }
+  .think-box.open .think-chev { transform: rotate(90deg); }
+  .think-body { display: none; padding: 6px 14px 12px 18px; border-top: 1px solid var(--border);
+                max-height: 360px; overflow-y: auto; }
+  .think-box.open .think-body { display: block; }
+  .tl-thought { font-size: 12.5px; line-height: 1.65; color: var(--text-sub); padding: 6px 10px;
+                margin: 4px 0 8px; border-left: 2px solid rgba(74,108,247,.35); background: var(--hover-bg);
+                border-radius: 0 8px 8px 0; white-space: pre-wrap; word-break: break-word; }
+  .tl-step { position: relative; padding: 6px 0 6px 20px; font-size: 12.5px; }
+  .tl-step::before { content: ''; position: absolute; left: 5px; top: 14px; width: 7px; height: 7px;
+                     border-radius: 50%; background: var(--border-2); }
+  .tl-step.running::before { background: var(--primary); animation: pulse-dot 1.2s infinite; }
+  .tl-step.ok::before { background: #10b981; }
+  .tl-step.fail::before { background: #ef4444; }
+  .tl-step:not(:last-child)::after { content: ''; position: absolute; left: 8px; top: 22px; bottom: -8px;
+                                     width: 1px; background: var(--border); }
+  .tl-step-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .tl-step-title { font-weight: 500; color: var(--text); }
+  .tl-step-dur { font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .tl-step-sum { font-size: 12px; color: var(--text-sub); margin-top: 2px; }
+  .tl-step-sum.fail { color: #e53935; }
+  .tl-args-toggle { font-size: 11px; color: var(--primary); background: none; border: none; cursor: pointer; padding: 0; margin-top: 3px; }
+  .tl-args-pre { display: none; margin-top: 4px; padding: 6px 8px; background: var(--code-bg); border-radius: 6px;
+                 font-size: 11px; color: var(--text-sub); white-space: pre-wrap; word-break: break-all; }
+  .tl-args-pre.open { display: block; }
+
+
+  .starter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; max-width: 620px; margin: 22px auto 0; text-align: left; }
+  .starter-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+                  cursor: pointer; transition: border-color .15s, transform .1s; box-shadow: var(--shadow); }
+  .starter-card:hover { border-color: var(--primary); transform: translateY(-1px); }
+  .starter-card .sc-t { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 3px; }
+  .starter-card .sc-d { font-size: 11.5px; color: var(--text-dim); }
+  @media (max-width: 640px) { .starter-grid { grid-template-columns: 1fr; } }
+
+
+  #vg-tooltip-element { z-index: 9999 !important; font-size: 12px !important; }
 </style>
 </head>
 <body>
@@ -210,26 +309,46 @@
   <div class="brand">Agent Pipeline</div>
   <button id="newchat">＋ 新建对话</button>
   <div id="convlist"></div>
-  <div class="foot">会话持久化于服务端 MySQL</div>
+  <div class="foot">会话持久化于服务端</div>
 </div>
 <div id="main">
   <header>
     <span class="title" id="convTitle">新对话</span>
-    <div class="hright"><span id="status">就绪</span><button id="roToggle" class="mode-btn" style="font-size:12px;padding:3px 10px;" title="开启后本会话只读查询不再逐次确认，直接放行（守门规则不变）">只读免确认：关</button><button id="themeToggle" title="切换深色/浅色主题">🌙</button></div>
+    <div class="hright"><span id="status">就绪</span><button id="canvasToggleBtn" class="mode-btn" style="font-size:12px;padding:3px 10px;display:none;" title="展开或收起右侧画布">画布</button><button id="roToggle" class="mode-btn" style="font-size:12px;padding:3px 10px;" title="开启后本会话只读查询不再逐次确认，直接放行（守门规则不变）">只读免确认：关</button><button id="themeToggle" title="切换深色/浅色主题">🌙</button></div>
   </header>
-  <div id="chat"></div>
-  <div id="inputbar">
-    <div class="inputbox">
-      <div class="modes">
-        <button class="mode-btn" data-mode="off">直接回答</button>
-        <button class="mode-btn active" data-mode="standard">标准思考</button>
-        <button class="mode-btn" data-mode="deep">深度思考</button>
-      </div>
-      <div class="inputrow">
-        <textarea id="input" placeholder="输入任务或问题，回车发送（Shift+回车换行）"></textarea>
-        <button id="send">发送</button>
+  <div id="workspace">
+    <div id="chatPane">
+      <div id="chat"></div>
+      <div id="inputbar">
+        <div class="inputbox">
+          <div class="modes">
+            <button class="mode-btn" data-mode="off">直接回答</button>
+            <button class="mode-btn active" data-mode="standard">标准思考</button>
+            <button class="mode-btn" data-mode="deep">深度思考</button>
+          </div>
+          <div class="inputrow">
+            <textarea id="input" placeholder="输入任务或问题，回车发送（Shift+回车换行）"></textarea>
+            <button id="send">发送</button>
+          </div>
+        </div>
       </div>
     </div>
+    <aside id="canvasPane">
+      <div class="canvas-head">
+        <div class="canvas-title"><span id="canvasTitle">分析画布</span><span id="canvasBadge" class="canvas-badge">0 项</span></div>
+        <div class="cbtns">
+          <button id="canvasWideBtn" class="cbtn" title="切换宽屏/分屏">宽屏</button>
+          <button id="canvasCloseBtn" class="cbtn" title="收起画布">收起 ✕</button>
+        </div>
+      </div>
+      <div id="canvasItems" class="canvas-items" style="display:none;"></div>
+      <div id="canvasTabs" class="canvas-tabs">
+        <button class="canvas-tab active" data-ctab="visual">可视化视图</button>
+        <button class="canvas-tab" data-ctab="table">完整数据表</button>
+        <button class="canvas-tab" data-ctab="meta">口径与溯源</button>
+      </div>
+      <div id="canvasBody" class="canvas-body"></div>
+    </aside>
   </div>
 </div>
 <script>
@@ -270,6 +389,7 @@ function applyTheme(t) {
   document.body.classList.toggle('dark', t === 'dark');
   themeToggle.textContent = t === 'dark' ? '☀️' : '🌙';
   try { localStorage.setItem('ap_theme', t); } catch (e) {}
+  if (typeof canvasPane !== 'undefined' && canvasPane && canvasPane.classList.contains('open') && typeof renderCanvas === 'function') renderCanvas();
 }
 applyTheme((function () { try { return localStorage.getItem('ap_theme') || 'light'; } catch (e) { return 'light'; } })());
 themeToggle.onclick = function () {
@@ -362,12 +482,31 @@ function renderSidebar() {
 // ---------- 聊天区渲染 ----------
 function renderChat() {
   chat.innerHTML = '';
+  canvasArtifacts.length = 0;
+  activeCanvasIdx = -1;
+  closeCanvas();
+  canvasToggleBtn.style.display = 'none';
   const c = activeConv();
   convTitle.textContent = c ? c.title : '新对话';
   if (!c || !c.messages.length) {
     const hint = document.createElement('div');
     hint.className = 'empty-hint';
-    hint.innerHTML = '<div class="big">开始新的对话</div>输入任务，智能体会搜索、阅读网页并给出带来源的回答';
+    hint.innerHTML = '<div class="big">Agent Pipeline 智能数据分析</div><div>输入业务指标、归因诊断或报告需求，右侧画布将自动呈现交互图表与明细</div><div class="starter-grid"></div>';
+    const sg = hint.querySelector('.starter-grid');
+    [
+      ['📊 区域多指标对比', '各区域销售额和订单数对比'],
+      ['🎯 核心指标环比', '华东区域本月销售额环比怎么样'],
+      ['🔍 增长归因诊断', '对比各物料销售额变化，分析主要拉动和拖累因素'],
+      ['📑 经营复盘报告', '帮我查完各区域销售表现后，生成一份结构化经营复盘报告'],
+    ].forEach(([t, q]) => {
+      const card = document.createElement('div');
+      card.className = 'starter-card';
+      card.innerHTML = '<div class="sc-t"></div><div class="sc-d"></div>';
+      card.querySelector('.sc-t').textContent = t;
+      card.querySelector('.sc-d').textContent = q;
+      card.onclick = () => { if (!busy) { input.value = q; send(); } };
+      sg.appendChild(card);
+    });
     chat.appendChild(hint);
     return;
   }
@@ -405,6 +544,29 @@ function buildReportBox(rp) {
   }
   return box;
 }
+
+const COL_LABELS = {
+  value: '指标数值',
+  sales_amount: '销售额',
+  sales_orders: '订单数',
+  sales_qty: '销售数量',
+  purchase_amount: '采购额',
+  purchase_orders: '采购订单数',
+  inventory_qty: '库存量',
+  customer_region: '客户区域',
+  supplier_region: '供应商区域',
+  material: '物料',
+  material_code: '物料编码',
+  customer: '客户',
+  supplier: '供应商',
+  order_date: '日期',
+  order_week: '周',
+  order_month: '月份',
+  warehouse: '仓库',
+  channel: '销售渠道',
+};
+function fmtCol(c) { return COL_LABELS[c] || c; }
+
 const CHART_PALETTE = ['#4a6cf7', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#64748b'];
 
 function fmtNum(v) {
@@ -450,7 +612,7 @@ function renderKpiCard(box, payload) {
     item.className = 'kpi-item';
     const lbl = document.createElement('div');
     lbl.className = 'kpi-label';
-    lbl.textContent = c === 'value' ? '指标数值' : c;
+    lbl.textContent = fmtCol(c);
     const vEl = document.createElement('div');
     vEl.className = 'kpi-value';
     vEl.textContent = typeof val === 'number' ? fmtNum(val) : String(val ?? '—');
@@ -500,7 +662,7 @@ function renderDataTable(box, payload) {
   bar.className = 'tbl-bar';
   const lin = document.createElement('div');
   lin.className = 'clineage';
-  if (payload.sql) lin.textContent = 'SQL: ' + payload.sql;
+  if (payload.artifact_ref) lin.textContent = '数据引用: ' + payload.artifact_ref;
   bar.appendChild(lin);
 
   const btnGroup = document.createElement('div');
@@ -513,18 +675,7 @@ function renderDataTable(box, payload) {
     toggleBtn.onclick = () => { expanded = !expanded; drawTable(); };
     btnGroup.appendChild(toggleBtn);
   }
-  if (payload.sql) {
-    const cpSql = document.createElement('button');
-    cpSql.className = 'cbtn';
-    cpSql.textContent = '复制SQL';
-    cpSql.onclick = () => {
-      const done = () => { cpSql.textContent = '已复制'; setTimeout(() => cpSql.textContent = '复制SQL', 1500); };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(payload.sql).then(done).catch(() => fallbackCopy(payload.sql, done));
-      } else fallbackCopy(payload.sql, done);
-    };
-    btnGroup.appendChild(cpSql);
-  }
+
   if (origRows.length <= 1) {
     const csvBtn = document.createElement('button');
     csvBtn.className = 'cbtn';
@@ -542,7 +693,7 @@ function renderDataTable(box, payload) {
       const th = document.createElement('th');
       if (isNumCol[ci]) th.className = 'num';
       const arrow = sortCol === ci ? (sortAsc ? ' ▲' : ' ▼') : '';
-      th.textContent = c + arrow;
+      th.textContent = fmtCol(c) + arrow;
       th.title = '点击排序';
       th.onclick = () => {
         if (sortCol === ci) sortAsc = !sortAsc;
@@ -588,32 +739,26 @@ function renderDataTable(box, payload) {
 }
 
 function appendChartBox(turn, payload) {
-  const box = document.createElement('div');
-  box.className = 'chartbox';
-  if (payload.artifact_ref) box.dataset.ref = String(payload.artifact_ref);
-  const chead = document.createElement('div');
-  chead.className = 'chead';
-  const st = document.createElement('div');
-  st.className = 'ctitle';
   const isSingle = payload._isKpi || (payload.rows && payload.rows.length === 1);
-  st.textContent = (isSingle ? '核心指标' : '数据报表') + '（' + (payload.row_count ?? (payload.rows || []).length) + ' 行 · 语义层 v' + (payload.sem_ver || '1.0') + '）';
-  chead.appendChild(st);
-  box.appendChild(chead);
-  turn.appendChild(box);
-
   if (isSingle) {
+    // 单行核心指标直接轻量内嵌在左侧回复下方，不强弹半屏右侧画布
+    const box = document.createElement('div');
+    box.className = 'chartbox kpibox';
+    const chead = document.createElement('div');
+    chead.className = 'chead';
+    const st = document.createElement('div');
+    st.className = 'ctitle';
+    st.textContent = '核心指标 · 语义层 v' + (payload.sem_ver || '1.0');
+    chead.appendChild(st);
+    box.appendChild(chead);
     renderKpiCard(box, payload);
-    renderDataTable(box, payload);
+    turn.appendChild(box);
     return box;
   }
-
-  const chartEl = document.createElement('div');
-  chartEl.className = 'chart';
-  box.appendChild(chartEl);
-  try { renderChart(chartEl, payload, box); } catch (e) { chartEl.textContent = '图表渲染失败'; }
-  addChartActions(box, chartEl, payload);
-  renderDataTable(box, payload);
-  return box;
+  const idx = registerCanvasArtifact('chart', payload);
+  const card = buildCanvasTriggerCard(idx, 'chart', payload);
+  turn.appendChild(card);
+  return card;
 }
 function appendMsgEl(m) {
   const c = activeConv();
@@ -640,13 +785,48 @@ function appendMsgEl(m) {
     p.appendChild(head); p.appendChild(body); turn.appendChild(p);
   } else if (m.kind === 'ai') {
     const turn = lastTurn();
+    if (m.thinkLog && m.thinkLog.length) {
+      const box = document.createElement('div');
+      box.className = 'think-box done';
+      const stepsCnt = m.thinkLog.filter(x => x.type === 'step').length;
+      const head = document.createElement('div');
+      head.className = 'think-head';
+      head.innerHTML = '<div class="think-head-l"><span class="think-dot"></span><span class="think-status"></span></div><div class="think-meta"><span class="think-chev">▶</span></div>';
+      head.querySelector('.think-status').textContent = '思考与执行过程（共 ' + stepsCnt + ' 步）';
+      const body = document.createElement('div');
+      body.className = 'think-body';
+      for (const it of m.thinkLog) {
+        if (it.type === 'thought') {
+          const t = document.createElement('div');
+          t.className = 'tl-thought'; t.textContent = it.text || '';
+          body.appendChild(t);
+        } else if (it.type === 'step') {
+          const s = document.createElement('div');
+          s.className = 'tl-step ' + (it.ok === false ? 'fail' : 'ok');
+          const top = document.createElement('div'); top.className = 'tl-step-top';
+          const tt = document.createElement('span'); tt.className = 'tl-step-title'; tt.textContent = it.label || '';
+          const td = document.createElement('span'); td.className = 'tl-step-dur';
+          if (it.elapsed_ms !== undefined && it.elapsed_ms !== null) td.textContent = it.elapsed_ms >= 1000 ? (it.elapsed_ms / 1000).toFixed(1) + 's' : it.elapsed_ms + 'ms';
+          top.appendChild(tt); top.appendChild(td); s.appendChild(top);
+          if (it.summary) {
+            const sm = document.createElement('div'); sm.className = 'tl-step-sum' + (it.ok === false ? ' fail' : '');
+            sm.textContent = (it.ok === false ? '✗ ' : '✓ ') + it.summary;
+            s.appendChild(sm);
+          }
+          body.appendChild(s);
+        }
+      }
+      head.addEventListener('click', () => box.classList.toggle('open'));
+      box.appendChild(head); box.appendChild(body);
+      turn.appendChild(box);
+    }
     const el = document.createElement('div');
     el.className = 'msg-ai';
     renderMarkdown(el, m.text);
     turn.appendChild(buildAIBlock(el, m));
     for (const kp of (m.kpis || [])) appendChartBox(turn, Object.assign({}, kp, {_isKpi: true}));
     for (const cp of (m.charts || [])) appendChartBox(turn, cp);
-    if (m.report) turn.appendChild(buildReportBox(m.report));
+    if (m.report) { const idx = registerCanvasArtifact('report', m.report); turn.appendChild(buildCanvasTriggerCard(idx, 'report', m.report)); }
   }
   chat.scrollTop = chat.scrollHeight;
 }
@@ -745,13 +925,252 @@ function sanitizeHtml(raw) {
   });
   return tpl.innerHTML;
 }
-function renderMarkdown(el, text) {
-  if (typeof marked === 'undefined') { el.textContent = text; return; }
-  try {
-    el.innerHTML = sanitizeHtml(marked.parse(text));
-  } catch (e) {
-    el.textContent = text;
+function extractSuggestions(text) {
+  const m = String(text || '').match(/\n?【推荐追问】([^\n]+)\s*$/);
+  if (!m) return { body: text || '', suggestions: [] };
+  const items = m[1].split(/[|｜]/).map(s => s.trim()).filter(Boolean).slice(0, 4);
+  return { body: String(text).slice(0, m.index).trimEnd(), suggestions: items };
+}
+function simpleMarkdown(md) {
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inlineFmt = s => esc(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const lines = String(md || '').split(/\r?\n/);
+  let out = [], i = 0;
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (ln.trim().startsWith('```')) {
+      const code = []; i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) { code.push(esc(lines[i])); i++; }
+      out.push('<pre><code>' + code.join('\n') + '</code></pre>'); i++; continue;
+    }
+    if (/^\s*\|.+\|\s*$/.test(ln) && i + 1 < lines.length && /^\s*\|[\s:|\-]+\|\s*$/.test(lines[i + 1])) {
+      const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const headers = parseRow(ln); i += 2;
+      let thtml = '<table><thead><tr>' + headers.map(h => '<th>' + inlineFmt(h) + '</th>').join('') + '</tr></thead><tbody>';
+      while (i < lines.length && /^\s*\|.+\|\s*$/.test(lines[i])) {
+        thtml += '<tr>' + parseRow(lines[i]).map(c => '<td>' + inlineFmt(c) + '</td>').join('') + '</tr>'; i++;
+      }
+      out.push(thtml + '</tbody></table>'); continue;
+    }
+    if (/^###\s+/.test(ln)) { out.push('<h3>' + inlineFmt(ln.replace(/^###\s+/, '')) + '</h3>'); i++; continue; }
+    if (/^##\s+/.test(ln)) { out.push('<h2>' + inlineFmt(ln.replace(/^##\s+/, '')) + '</h2>'); i++; continue; }
+    if (/^#\s+/.test(ln)) { out.push('<h1>' + inlineFmt(ln.replace(/^#\s+/, '')) + '</h1>'); i++; continue; }
+    if (/^>\s?/.test(ln)) { out.push('<blockquote>' + inlineFmt(ln.replace(/^>\s?/, '')) + '</blockquote>'); i++; continue; }
+    if (/^\s*[-*]\s+/.test(ln)) {
+      let items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) { items.push('<li>' + inlineFmt(lines[i].replace(/^\s*[-*]\s+/, '')) + '</li>'); i++; }
+      out.push('<ul>' + items.join('') + '</ul>'); continue;
+    }
+    if (/^\s*\d+\.\s+/.test(ln)) {
+      let items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { items.push('<li>' + inlineFmt(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>'); i++; }
+      out.push('<ol>' + items.join('') + '</ol>'); continue;
+    }
+    if (!ln.trim()) { i++; continue; }
+    out.push('<p>' + inlineFmt(ln) + '</p>'); i++;
   }
+  return out.join('');
+}
+function renderMarkdown(el, text) {
+  const parsed = extractSuggestions(text);
+  try {
+    const rawHtml = (typeof marked !== 'undefined') ? marked.parse(parsed.body) : simpleMarkdown(parsed.body);
+    el.innerHTML = sanitizeHtml(rawHtml);
+  } catch (e) {
+    el.textContent = parsed.body;
+  }
+  // 渲染可点击推荐追问芯片
+  const parent = el.parentElement;
+  if (parent) {
+    const oldRow = parent.querySelector(':scope > .sugg-row');
+    if (oldRow) oldRow.remove();
+    if (parsed.suggestions.length) {
+      const row = document.createElement('div');
+      row.className = 'sugg-row';
+      for (const q of parsed.suggestions) {
+        const btn = document.createElement('button');
+        btn.className = 'sugg-chip';
+        btn.textContent = '↗ ' + q;
+        btn.onclick = () => { if (!busy) { input.value = q; send(); } };
+        row.appendChild(btn);
+      }
+      parent.appendChild(row);
+    }
+  }
+}
+
+// ---------- 右侧画布管理器（Split-Screen Canvas） ----------
+const canvasPane = document.getElementById('canvasPane');
+const canvasTitle = document.getElementById('canvasTitle');
+const canvasBadge = document.getElementById('canvasBadge');
+const canvasItemsEl = document.getElementById('canvasItems');
+const canvasTabsEl = document.getElementById('canvasTabs');
+const canvasBody = document.getElementById('canvasBody');
+const canvasToggleBtn = document.getElementById('canvasToggleBtn');
+const canvasWideBtn = document.getElementById('canvasWideBtn');
+const canvasCloseBtn = document.getElementById('canvasCloseBtn');
+
+const canvasArtifacts = []; // [{id, kind: 'chart'|'kpi'|'report', title, payload}]
+let activeCanvasIdx = -1;
+let activeCanvasTab = 'visual';
+
+function openCanvas(idx) {
+  if (idx !== undefined && idx >= 0 && idx < canvasArtifacts.length) activeCanvasIdx = idx;
+  if (activeCanvasIdx < 0 && canvasArtifacts.length) activeCanvasIdx = canvasArtifacts.length - 1;
+  if (activeCanvasIdx < 0) return;
+  canvasPane.classList.add('open');
+  canvasToggleBtn.style.display = 'inline-block';
+  canvasToggleBtn.textContent = '收起画布';
+  renderCanvas();
+}
+function closeCanvas() {
+  canvasPane.classList.remove('open', 'wide');
+  canvasWideBtn.textContent = '宽屏';
+  if (canvasArtifacts.length) {
+    canvasToggleBtn.style.display = 'inline-block';
+    canvasToggleBtn.textContent = '打开画布 (' + canvasArtifacts.length + ')';
+  }
+}
+canvasToggleBtn.addEventListener('click', () => canvasPane.classList.contains('open') ? closeCanvas() : openCanvas());
+canvasCloseBtn.addEventListener('click', closeCanvas);
+canvasWideBtn.addEventListener('click', () => {
+  const isWide = canvasPane.classList.toggle('wide');
+  canvasWideBtn.textContent = isWide ? '分屏' : '宽屏';
+});
+canvasTabsEl.querySelectorAll('.canvas-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeCanvasTab = btn.dataset.ctab;
+    canvasTabsEl.querySelectorAll('.canvas-tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderCanvas();
+  });
+});
+
+function registerCanvasArtifact(kind, payload) {
+  const ref = payload && payload.artifact_ref ? String(payload.artifact_ref) : '';
+  const title = kind === 'report' ? '结构化分析报告'
+    : kind === 'kpi' ? ('核心指标 · ' + ((payload.columns || [])[0] || 'KPI'))
+    : ('数据报表 (' + (payload.row_count ?? (payload.rows || []).length) + '行)');
+  let idx = ref ? canvasArtifacts.findIndex(a => a.ref && a.ref === ref && a.kind === kind) : -1;
+  const item = { id: 'ca_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), ref, kind, title, payload };
+  if (idx >= 0) canvasArtifacts[idx] = item;
+  else { canvasArtifacts.push(item); idx = canvasArtifacts.length - 1; }
+  canvasBadge.textContent = canvasArtifacts.length + ' 项';
+  openCanvas(idx);
+  return idx;
+}
+
+function renderCanvas() {
+  if (activeCanvasIdx < 0 || !canvasArtifacts[activeCanvasIdx]) return;
+  const cur = canvasArtifacts[activeCanvasIdx];
+  canvasTitle.textContent = cur.title;
+  canvasBadge.textContent = (activeCanvasIdx + 1) + ' / ' + canvasArtifacts.length;
+
+  // 多项切换胶囊栏
+  if (canvasArtifacts.length > 1) {
+    canvasItemsEl.style.display = 'flex';
+    canvasItemsEl.innerHTML = '';
+    canvasArtifacts.forEach((a, i) => {
+      const p = document.createElement('button');
+      p.className = 'canvas-pill' + (i === activeCanvasIdx ? ' active' : '');
+      p.textContent = (i + 1) + '. ' + a.title;
+      p.onclick = () => { activeCanvasIdx = i; renderCanvas(); };
+      canvasItemsEl.appendChild(p);
+    });
+  } else {
+    canvasItemsEl.style.display = 'none';
+  }
+
+  // 报告无数据表/SQL 标签时隐藏 Tab 栏
+  canvasTabsEl.style.display = cur.kind === 'report' ? 'none' : 'flex';
+  canvasBody.innerHTML = '';
+
+  if (cur.kind === 'report') {
+    canvasBody.appendChild(buildReportBox(cur.payload));
+    return;
+  }
+  const p = cur.payload;
+  if (activeCanvasTab === 'visual') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const chead = document.createElement('div');
+    chead.className = 'chead';
+    const st = document.createElement('div');
+    st.className = 'ctitle';
+    st.textContent = cur.title + ' · 语义层 v' + (p.sem_ver || '1.0');
+    chead.appendChild(st);
+    box.appendChild(chead);
+    canvasBody.appendChild(box);
+    if (cur.kind === 'kpi') {
+      renderKpiCard(box, p);
+      renderDataTable(box, p);
+    } else {
+      const chartEl = document.createElement('div');
+      chartEl.className = 'chart';
+      box.appendChild(chartEl);
+      try { renderChart(chartEl, p, box); } catch (e) { chartEl.textContent = '图表渲染失败'; }
+      addChartActions(box, chartEl, p);
+    }
+  } else if (activeCanvasTab === 'table') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const search = document.createElement('input');
+    search.className = 'canvas-search';
+    search.placeholder = '搜索过滤表格任意列…';
+    box.appendChild(search);
+    const holder = document.createElement('div');
+    box.appendChild(holder);
+    canvasBody.appendChild(box);
+    const drawFiltered = () => {
+      holder.innerHTML = '';
+      const q = search.value.trim().toLowerCase();
+      const filteredRows = q ? (p.rows || []).filter(r => r.some(v => String(v ?? '').toLowerCase().includes(q))) : (p.rows || []);
+      renderDataTable(holder, Object.assign({}, p, {rows: filteredRows}));
+    };
+    search.addEventListener('input', drawFiltered);
+    drawFiltered();
+  } else if (activeCanvasTab === 'meta') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const rowsInfo = [
+      ['语义层版本', 'v' + (p.sem_ver || '1.0')],
+      ['返回行数', String(p.row_count ?? (p.rows || []).length) + ' 行'],
+      ['数据引用 ID', p.artifact_ref || '—'],
+      ['展示字段', (p.columns || []).map(fmtCol).join('、') || '—'],
+    ];
+    if (p.compare && p.compare.note) rowsInfo.push(['对比口径说明', p.compare.note]);
+    const tbl = document.createElement('table');
+    for (const [k, v] of rowsInfo) {
+      const tr = document.createElement('tr');
+      const th = document.createElement('th'); th.style.width = '120px'; th.textContent = k;
+      const td = document.createElement('td'); td.style.whiteSpace = 'normal'; td.textContent = v;
+      tr.appendChild(th); tr.appendChild(td); tbl.appendChild(tr);
+    }
+    box.appendChild(tbl);
+    canvasBody.appendChild(box);
+  }
+}
+
+function buildCanvasTriggerCard(idx, kind, payload) {
+  const card = document.createElement('div');
+  card.className = 'canvas-trigger';
+  if (payload && payload.artifact_ref) card.dataset.ref = String(payload.artifact_ref);
+  const icon = kind === 'report' ? '📑' : kind === 'kpi' ? '🎯' : '📊';
+  const name = kind === 'report' ? '结构化分析报告'
+    : kind === 'kpi' ? ('核心指标：' + fmtNum((payload.rows && payload.rows[0] && payload.rows[0][0]) ?? ''))
+    : ('交互式数据报表（' + (payload.row_count ?? (payload.rows || []).length) + ' 行）');
+  const meta = kind === 'report' ? (payload.conclusion || '').slice(0, 48)
+    : ('字段: ' + (payload.columns || []).join(', ') + ' · 点击在右侧画布查看');
+  card.innerHTML = '<div class="ct-left"><span class="ct-icon">' + icon + '</span><div style="min-width:0"><div class="ct-name"></div><div class="ct-meta"></div></div></div><span class="ct-open">在画布查看 →</span>';
+  card.querySelector('.ct-name').textContent = name;
+  card.querySelector('.ct-meta').textContent = meta;
+  card.addEventListener('click', () => { activeCanvasTab = 'visual'; openCanvas(idx); });
+  return card;
 }
 function ensureAI() {
   const c = activeConv();
@@ -762,6 +1181,108 @@ function ensureAI() {
   el.className = 'msg-ai';
   turn.appendChild(buildAIBlock(el, m));
   return { m, el };
+}
+
+
+let curTimeline = null;
+
+function ensureTimeline() {
+  if (curTimeline) return curTimeline;
+  const turn = lastTurn();
+  const box = document.createElement('div');
+  box.className = 'think-box running open';
+  const head = document.createElement('div');
+  head.className = 'think-head';
+  head.innerHTML = '<div class="think-head-l"><span class="think-dot"></span><span class="think-status">正在思考…</span></div><div class="think-meta"><span class="think-timer">0.0s</span><span class="think-chev">▶</span></div>';
+  const body = document.createElement('div');
+  body.className = 'think-body';
+  head.addEventListener('click', () => box.classList.toggle('open'));
+  box.appendChild(head);
+  box.appendChild(body);
+  // 放在 AI 回复气泡之前
+  const aiBlock = turn.querySelector(':scope > .ai-block');
+  if (aiBlock) turn.insertBefore(box, aiBlock);
+  else turn.appendChild(box);
+
+  const statusSpan = head.querySelector('.think-status');
+  const timerSpan = head.querySelector('.think-timer');
+  const t0 = Date.now();
+  const timerId = setInterval(() => {
+    timerSpan.textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's';
+  }, 150);
+
+  curTimeline = {
+    box, body, statusSpan, timerSpan, t0, timerId,
+    stepCount: 0, activeThoughtEl: null, activeStepEl: null,
+    appendThought(text) {
+      if (!this.activeThoughtEl) {
+        const el = document.createElement('div');
+        el.className = 'tl-thought';
+        this.body.appendChild(el);
+        this.activeThoughtEl = el;
+      }
+      this.activeThoughtEl.textContent += text;
+      this.statusSpan.textContent = '深度思考中…';
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    startStep(label, argsObj) {
+      this.activeThoughtEl = null;
+      this.stepCount += 1;
+      const item = document.createElement('div');
+      item.className = 'tl-step running';
+      const top = document.createElement('div');
+      top.className = 'tl-step-top';
+      const title = document.createElement('span');
+      title.className = 'tl-step-title';
+      title.textContent = label || '执行步骤';
+      const dur = document.createElement('span');
+      dur.className = 'tl-step-dur';
+      dur.textContent = '进行中…';
+      top.appendChild(title); top.appendChild(dur);
+      const sum = document.createElement('div');
+      sum.className = 'tl-step-sum';
+      item.appendChild(top); item.appendChild(sum);
+      if (argsObj && Object.keys(argsObj).length) {
+        const btn = document.createElement('button');
+        btn.className = 'tl-args-toggle';
+        btn.textContent = '查看参数';
+        const pre = document.createElement('pre');
+        pre.className = 'tl-args-pre';
+        pre.textContent = JSON.stringify(argsObj, null, 2);
+        btn.onclick = (e) => { e.stopPropagation(); const on = pre.classList.toggle('open'); btn.textContent = on ? '收起参数' : '查看参数'; };
+        item.appendChild(btn); item.appendChild(pre);
+      }
+      this.body.appendChild(item);
+      this.activeStepEl = { item, dur, sum, t0: Date.now() };
+      this.statusSpan.textContent = label || '执行中…';
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    finishStep(ok, summary, elapsedMs) {
+      if (!this.activeStepEl) return;
+      const s = this.activeStepEl;
+      s.item.classList.remove('running');
+      s.item.classList.add(ok === false ? 'fail' : 'ok');
+      const ms = (elapsedMs !== undefined && elapsedMs !== null) ? elapsedMs : (Date.now() - s.t0);
+      s.dur.textContent = ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms';
+      if (summary) {
+        s.sum.textContent = (ok === false ? '✗ ' : '✓ ') + summary;
+        if (ok === false) s.sum.classList.add('fail');
+      }
+      this.activeStepEl = null;
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    finishAll() {
+      clearInterval(this.timerId);
+      const total = ((Date.now() - this.t0) / 1000).toFixed(1) + 's';
+      this.timerSpan.textContent = total;
+      this.box.classList.remove('running');
+      this.box.classList.add('done');
+      this.statusSpan.textContent = '思考与执行完成（共 ' + this.stepCount + ' 步）';
+      // 完成后自动折叠，保持主界面清爽（随时可点开回看）
+      this.box.classList.remove('open');
+    }
+  };
+  return curTimeline;
 }
 
 async function send() {
@@ -789,7 +1310,7 @@ async function send() {
 
   c.messages.push({ kind: 'user', text });
   appendMsgEl(c.messages[c.messages.length - 1]);
-  curThinking = null; curTool = null; curAI = null; curPlanEl = null;
+  curThinking = null; curTool = null; curAI = null; curPlanEl = null; curTimeline = null;
 
   try {
     const resp = await authFetch('api/chat', {
@@ -864,35 +1385,23 @@ async function send() {
             if (fill) fill.style.width = payload.progress + '%';
           }
         } else if (eventName === 'status') {
-          if (!curThinking) curThinking = ensurePanel('thinking');
-          curThinking.m.text += payload.text + '\n';
-          curThinking.body.textContent += payload.text + '\n';
-          curThinking.body.scrollTop = curThinking.body.scrollHeight;
-          statusEl.textContent = '处理中…';
+          ensureTimeline().appendThought((payload.text || '') + '\n');
+          statusEl.textContent = '思考中…';
         } else if (eventName === 'thinking') {
-          if (!curThinking) curThinking = ensurePanel('thinking');
-          curThinking.m.text += payload.text;
-          curThinking.body.textContent += payload.text;
-          curThinking.body.scrollTop = curThinking.body.scrollHeight;
+          ensureTimeline().appendThought(payload.text || '');
           statusEl.textContent = '深度思考中…';
         } else if (eventName === 'tool_start') {
-          // 工具调用开始：清空 AI 气泡中的过程话术（逐 token 流式期间 agent 每轮都有话术），最终回复完整保留
           if (curAI) { curAI.m.text = ''; renderMarkdown(curAI.el, ''); }
-          if (!curTool) curTool = ensurePanel('tool');
-          curTool._t0 = Date.now();
-          const line = '🔧 ' + payload.tool + ' ' + JSON.stringify(payload.args) + '\n';
-          curTool.m.text += line;
-          curTool.body.textContent += line;
-          statusEl.textContent = '执行工具: ' + payload.tool;
+          ensureTimeline().startStep(payload.label || ('执行工具：' + payload.tool), payload.args);
+          statusEl.textContent = payload.label || ('执行工具: ' + payload.tool);
         } else if (eventName === 'tool_end') {
-          if (!curTool) curTool = ensurePanel('tool');
-          const pv = payload.preview.startsWith('SQL:') ? payload.preview : payload.preview.slice(0, 100);
-          const ms = curTool._t0 ? Date.now() - curTool._t0 : null;
-          const dur = ms !== null ? '（' + (ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms') + '）' : '';
-          const line = '   ↳ ' + pv + dur + '\n';
-          curTool.m.text += line;
-          curTool.body.textContent += line;
-          curTool.body.scrollTop = curTool.body.scrollHeight;
+          const sum = payload.summary || (payload.preview || '').slice(0, 100);
+          ensureTimeline().finishStep(payload.ok !== false, sum, payload.elapsed_ms);
+        } else if (eventName === 'verify_start') {
+          ensureTimeline().startStep(payload.label || '核验数据充分性', null);
+          statusEl.textContent = '核验数据中…';
+        } else if (eventName === 'verify_end') {
+          ensureTimeline().finishStep(payload.ok !== false, payload.summary || '核验完成', payload.elapsed_ms);
         } else if (eventName === 'confirm_request') {
           const turn = lastTurn();
           const box = document.createElement('div');
@@ -955,7 +1464,7 @@ async function send() {
           }
           turn.appendChild(box);
           chat.scrollTop = chat.scrollHeight;
-        } else if (eventName === 'trace') {
+        } else if (eventName === 'trace' && !curTimeline) {
           const turn = lastTurn();
           const box = document.createElement('div');
           box.className = 'trace';
@@ -1005,9 +1514,11 @@ async function send() {
           chat.scrollTop = chat.scrollHeight;
         } else if (eventName === 'report') {
           const turn = lastTurn();
-          turn.appendChild(buildReportBox(payload));
+          const idx = registerCanvasArtifact('report', payload);
+          turn.appendChild(buildCanvasTriggerCard(idx, 'report', payload));
           chat.scrollTop = chat.scrollHeight;
         } else if (eventName === 'end') {
+          if (curTimeline) curTimeline.finishAll();
           statusEl.textContent = '完成 · ' + payload.steps + ' 步';
         }
       }
@@ -1023,6 +1534,7 @@ async function send() {
     }
   }
   saveConvs();
+  if (curTimeline && curTimeline.box.classList.contains('running')) curTimeline.finishAll();
   curAbort = null;
   busy = false;
   sendBtn.textContent = '发送';
@@ -1065,48 +1577,108 @@ function renderECharts(el, payload) {
   if (!numIdx.length) { chart.setOption({title: {text: '无数值列', left: 'center', top: 'middle', textStyle: {color: txtColor}}}); return chart; }
   const labels = rows.map(r => dimIdx.map(i => r[i]).join(' '));
   const isTime = dimIdx.some(i => /date|month|日期|时间|月份|周/.test(cols[i]));
-  const mkSeries = (type) => numIdx.map((i, si) => ({
-    name: cols[i] === 'value' ? '数值' : cols[i], type,
-    data: rows.map(r => Number(r[i])),
-    smooth: type === 'line',
-    itemStyle: {borderRadius: type === 'bar' ? [4, 4, 0, 0] : 0},
-    areaStyle: type === 'line' ? {opacity: 0.14} : undefined,
-  }));
   const ctype = payload.chart_type || 'auto';
-  const legend = numIdx.length > 1 ? {data: numIdx.map(i => cols[i] === 'value' ? '数值' : cols[i]), textStyle: {color: txtColor}} : undefined;
+  const hasNeg = rows.some(r => Number(r[numIdx[0]]) < 0);
+  // 显式指定 dual 或双指标量纲相差 >= 10 倍时启用双 Y 轴
+  let useDualY = (ctype === 'dual' && numIdx.length >= 2);
+  if (!useDualY && numIdx.length === 2 && ctype !== 'stacked' && ctype !== 'scatter') {
+    const m0 = Math.max(...rows.map(r => Math.abs(Number(r[numIdx[0]]) || 0)));
+    const m1 = Math.max(...rows.map(r => Math.abs(Number(r[numIdx[1]]) || 0)));
+    if (m0 > 0 && m1 > 0 && Math.max(m0 / m1, m1 / m0) >= 10) useDualY = true;
+  }
+  const mkSeries = (type, stacked) => numIdx.map((i, si) => {
+    const stype = (useDualY && si === 1) ? 'line' : type;
+    return {
+      name: fmtCol(cols[i]), type: stype,
+      stack: stacked ? 'total' : undefined,
+      yAxisIndex: (useDualY && si === 1) ? 1 : 0,
+      data: rows.map(r => Number(r[i])),
+      smooth: stype === 'line',
+      symbolSize: stype === 'line' ? 7 : undefined,
+      itemStyle: {borderRadius: stype === 'bar' ? (ctype === 'barh' ? [0, 4, 4, 0] : [4, 4, 0, 0]) : 0},
+      areaStyle: (stype === 'line' && !useDualY) ? {opacity: 0.14} : undefined,
+    };
+  });
+  const legend = numIdx.length > 1 ? {top: 4, data: numIdx.map(i => fmtCol(cols[i])), textStyle: {color: txtColor}} : undefined;
+  const axisTooltip = {
+    trigger: 'axis',
+    confine: true,
+    axisPointer: {type: useDualY ? 'cross' : 'shadow'},
+  };
+  const itemTooltip = {trigger: 'item', confine: true};
   const pieSeries = {
     type: 'pie', radius: ['36%', '66%'],
     label: {color: txtColor, formatter: '{b}: {d}%'},
     data: rows.map((r, i) => ({name: labels[i], value: Number(r[numIdx[0]])})),
   };
-  const yAxisCfg = {
+  const yAxisSingle = {
     type: 'value',
     axisLabel: {color: txtColor, formatter: fmtCompactAxis},
     splitLine: {lineStyle: {color: gridColor}},
   };
+  const yAxisCfg = useDualY ? [
+    Object.assign({name: fmtCol(cols[numIdx[0]]), nameTextStyle: {color: txtColor, fontSize: 11}}, yAxisSingle),
+    {type: 'value', name: fmtCol(cols[numIdx[1]]), nameTextStyle: {color: txtColor, fontSize: 11}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {show: false}},
+  ] : yAxisSingle;
   const xAxisCfg = (rotate) => ({
     type: 'category', data: labels,
     axisLabel: {color: txtColor, rotate: rotate ? 28 : 0},
     axisLine: {lineStyle: {color: gridColor}},
   });
+  const gridCfg = {left: 16, right: useDualY ? 20 : 16, top: legend ? 44 : 24, bottom: 24, containLabel: true};
+
   let option;
-  if (ctype === 'pie') {
-    option = {color: CHART_PALETTE, tooltip: {trigger: 'item'}, series: [pieSeries]};
+  if (ctype === 'pie' && !hasNeg) {
+    option = {color: CHART_PALETTE, tooltip: itemTooltip, series: [pieSeries]};
+  } else if (ctype === 'scatter' && numIdx.length >= 2) {
+    option = {
+      color: CHART_PALETTE,
+      tooltip: {
+        trigger: 'item', confine: true,
+        formatter: (p) => `${p.data[2]}<br/>${fmtCol(cols[numIdx[0]])}: ${fmtNum(p.data[0])}<br/>${fmtCol(cols[numIdx[1]])}: ${fmtNum(p.data[1])}`,
+      },
+      xAxis: {type: 'value', name: fmtCol(cols[numIdx[0]]), nameTextStyle: {color: txtColor}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {lineStyle: {color: gridColor}}},
+      yAxis: {type: 'value', name: fmtCol(cols[numIdx[1]]), nameTextStyle: {color: txtColor}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {lineStyle: {color: gridColor}}},
+      series: [{type: 'scatter', symbolSize: 12, data: rows.map((r, i) => [Number(r[numIdx[0]]), Number(r[numIdx[1]]), labels[i]])}],
+      grid: gridCfg,
+    };
+  } else if (ctype === 'barh') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: yAxisSingle,
+      yAxis: {type: 'category', inverse: true, data: labels, axisLabel: {color: txtColor}, axisLine: {lineStyle: {color: gridColor}}},
+      series: mkSeries('bar', false),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'stacked') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisSingle,
+      series: mkSeries('bar', true),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'dual') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisCfg,
+      series: mkSeries('bar', false),
+      grid: gridCfg,
+    };
   } else if (ctype === 'line' || (ctype === 'auto' && isTime)) {
     option = {
-      color: CHART_PALETTE, tooltip: {trigger: 'axis'}, legend,
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
       xAxis: xAxisCfg(labels.some(l => l.length > 8)), yAxis: yAxisCfg,
-      series: mkSeries('line'),
-      grid: {left: 56, right: 20, top: legend ? 40 : 20, bottom: 36, containLabel: true},
+      series: mkSeries('line', false),
+      grid: gridCfg,
     };
-  } else if (ctype === 'auto' && dimIdx.length === 1 && rows.length <= 8 && numIdx.length === 1) {
-    option = {color: CHART_PALETTE, tooltip: {trigger: 'item'}, series: [pieSeries]};
+  } else if (ctype === 'auto' && dimIdx.length === 1 && rows.length <= 8 && numIdx.length === 1 && !hasNeg) {
+    option = {color: CHART_PALETTE, tooltip: itemTooltip, series: [pieSeries]};
   } else {
     option = {
-      color: CHART_PALETTE, tooltip: {trigger: 'axis'}, legend,
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
       xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisCfg,
-      series: mkSeries('bar'),
-      grid: {left: 56, right: 20, top: legend ? 40 : 20, bottom: 44, containLabel: true},
+      series: mkSeries('bar', false),
+      grid: gridCfg,
     };
   }
   chart.setOption(option);
@@ -1127,7 +1699,7 @@ function renderChart(el, payload, box) {
           legend: Object.assign({}, (spec.config || {}).legend || {}, {labelColor: '#b9bac6', titleColor: '#b9bac6'}),
         });
       }
-      vegaEmbed(el, spec, {actions: false, renderer: 'svg'}).then(function (res) {
+      vegaEmbed(el, spec, {actions: false, renderer: 'svg', tooltip: {theme: document.body.classList.contains('dark') ? 'dark' : 'light'}}).then(function (res) {
         el._vegaView = res.view;
       }).catch(function () {
         payload._vegaFailed = true;
@@ -1184,11 +1756,12 @@ function addChartActions(box, chartEl, payload) {
     btns.appendChild(orig);
   }
 
-  for (const t of ['bar', 'pie', 'line']) {
+  const btnTypes = [['bar', '柱状'], ['barh', '条形'], ['line', '折线'], ['pie', '饼图'], ['dual', '双轴']];
+  for (const [t, lbl] of btnTypes) {
     const b = document.createElement('button');
     const active = (payload._forceEcharts || !payload.vega_spec || payload._vegaFailed) && (payload.chart_type || 'auto') === t;
     b.className = 'cbtn' + (active ? ' on' : '');
-    b.textContent = t === 'bar' ? '柱状' : t === 'pie' ? '饼图' : '折线';
+    b.textContent = lbl;
     b.onclick = function () {
       const inst = echarts.getInstanceByDom(chartEl);
       if (inst) inst.dispose();
@@ -1265,7 +1838,10 @@ async function loadConvMessages(conv) {
     conv.messages = data.messages.map(m => {
       if (m.role === 'user') return { kind: 'user', text: m.content };
       const content = m.content || '';
-      const text = content.split('<!--CHART:')[0].split('<!--KPI:')[0].split('<!--REPORT:')[0].trim();
+      const text = content.split('<!--THINK:')[0].split('<!--CHART:')[0].split('<!--KPI:')[0].split('<!--REPORT:')[0].trim();
+      let thinkLog = null;
+      const tm = /<!--THINK:(.*?)-->/s.exec(content);
+      if (tm) { try { thinkLog = JSON.parse(tm[1]); } catch (e) {} }
       const kpis = [];
       const kre = /<!--KPI:(.*?)-->/gs;
       let km;
@@ -1281,7 +1857,7 @@ async function loadConvMessages(conv) {
       let report = null;
       const rm = /<!--REPORT:(.*?)-->/s.exec(content);
       if (rm) { try { report = JSON.parse(rm[1]); } catch (e) {} }
-      return { kind: 'ai', text, kpis, charts, report };
+      return { kind: 'ai', text, thinkLog, kpis, charts, report };
     });
     conv.loaded = true;
   } catch (e) {
@@ -1301,6 +1877,9 @@ renderChat = async function() {
 function startApp() {
   if (startApp._done) return;
   startApp._done = true;
+  authFetch('api/semantic/labels').then(r => r.ok ? r.json() : null).then(d => {
+    if (d && d.labels) Object.assign(COL_LABELS, d.labels);
+  }).catch(() => {});
   restoreFromServer();
 }
 (function checkLogin() {

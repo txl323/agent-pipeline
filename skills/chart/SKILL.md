@@ -2,83 +2,115 @@
 name: chart
 description: 高级定制图表技能（Vega-Lite）。仅在需要双轴图、热力图、箱线图、分面多图或用户明确要求定制图型/换图时加载；常规单指标柱/折/饼图由 query_data(draw=true) 自动渲染，无需加载本技能。
 ---
-# 图表生成技能（Vega-Lite）
+# 高级定制图表技能（Vega-Lite 生产模板库）
 
-输入：`artifact_ref`（查询结果引用）+ 自然语言图表诉求。
-输出：Vega-Lite spec（JSON），**不含 data 字段、不含任何业务数据值**，由代码校验并注入数据后渲染。
+输入：已有查询结果（默认最近一次，或多图场景下显式指定 `artifact_ref`）+ 定制图表诉求。
+输出：不含 `data` 字段的声明式 Vega-Lite JSON，由 `validate_inject(spec_json, artifact_ref="")` 校验列名并注入真实数据、自适应宽度与现代主题配色。
 
-## 核心原则
-- **模型只出 Vega-Lite spec，绝不出 data 字段、绝不出业务数字**
-- spec 的 encoding.field **必须是结果集里真实存在的列名**（由校验环节比对 result.columns，不存在则拒绝）
-- 数据全部来自 result.rows，代码自动完成行转对象并注入 spec.data.values
-- 新图型**直接按 Vega-Lite 语法写**，无需等待代码支持
+## 核心铁律
+1. **严禁写 `data` 字段与任何业务数字**——数据全部由系统从 `artifact_ref` 自动注入；
+2. **`encoding.field` 必须是结果集 `columns` 中真实存在的列名**（校验失败时请根据返回的 `columns` 列表立刻修正重试）；
+3. **多图精准绑定**：若本轮执行了多次 `query_data`，调用 `validate_inject` 时务必传入对应查询的 `artifact_ref`，避免覆盖错图表；
+4. **始终加 `tooltip`**，让鼠标悬停可精确读取维度名与千分位数值。
 
-## spec 结构要求
-必须包含以下之一：
-- `mark`：单图（如 bar/line/point/rect 等）
-- `layer`：多图层叠加（如双轴图）
-- `facet` / `concat`：分面/多图组合
+## 5 套开箱即用的生产模板
 
-**禁止包含 `data` 字段**——数据由代码注入。
+### 模板 1：排序水平柱状图（适合 Top N 排名、中文长名称不重叠）
+```json
+{
+  "mark": {"type": "bar", "cornerRadiusEnd": 4},
+  "encoding": {
+    "y": {"field": "material", "type": "nominal", "sort": "-x", "title": "物料"},
+    "x": {"field": "sales_amount", "type": "quantitative", "title": "销售额", "axis": {"format": ",.0f"}},
+    "color": {"field": "sales_amount", "type": "quantitative", "legend": null, "scale": {"scheme": "blues"}},
+    "tooltip": [
+      {"field": "material", "type": "nominal", "title": "物料"},
+      {"field": "sales_amount", "type": "quantitative", "title": "销售额", "format": ",.2f"}
+    ]
+  }
+}
+```
 
-## mark 常用值
-| mark | 适用场景 |
-|------|----------|
-| `bar` | 分类对比 |
-| `line` | 趋势/时序 |
-| `point` | 散点/相关性 |
-| `rect` | 热力图（配合 color encoding） |
-| `boxplot` | 箱线图 |
-| `area` | 面积图 |
-| `arc` | 饼图/环图（配合 theta） |
+### 模板 2：带面积渐变的趋势折线图（适合按日/周/月走势）
+```json
+{
+  "mark": {"type": "area", "line": {"color": "#4a6cf7", "strokeWidth": 2.5}, "point": true, "opacity": 0.18},
+  "encoding": {
+    "x": {"field": "order_month", "type": "ordinal", "title": "月份"},
+    "y": {"field": "value", "type": "quantitative", "title": "销售额", "axis": {"format": ",.0f"}},
+    "tooltip": [
+      {"field": "order_month", "type": "ordinal", "title": "月份"},
+      {"field": "value", "type": "quantitative", "title": "销售额", "format": ",.2f"}
+    ]
+  }
+}
+```
 
-## encoding 常用通道
-- `x` / `y`：坐标轴，指定 field 和 type（quantitative/temporal/ordinal/nominal）
-- `color`：颜色映射（分面/热力/分组）
-- `size`：大小编码
-- `theta`：饼图角度
-- `tooltip`：悬停提示
-
-## 双轴图（layer + resolve）
-量纲不同的双指标（如销售额+数量）：
+### 模板 3：双轴柱折组合图（量纲不同的双指标：销售额 + 订单数）
 ```json
 {
   "layer": [
-    {"mark": "bar", "encoding": {"x": {"field": "date", "type": "temporal"}, "y": {"field": "sales", "type": "quantitative"}}},
-    {"mark": "line", "encoding": {"x": {"field": "date", "type": "temporal"}, "y": {"field": "qty", "type": "quantitative"}}}
+    {
+      "mark": {"type": "bar", "opacity": 0.85, "cornerRadiusTopLeft": 4, "cornerRadiusTopRight": 4, "color": "#4a6cf7"},
+      "encoding": {
+        "x": {"field": "customer_region", "type": "nominal", "title": "区域"},
+        "y": {"field": "sales_amount", "type": "quantitative", "title": "销售额", "axis": {"format": ",.0f"}},
+        "tooltip": [
+          {"field": "customer_region", "type": "nominal", "title": "区域"},
+          {"field": "sales_amount", "type": "quantitative", "title": "销售额", "format": ",.2f"}
+        ]
+      }
+    },
+    {
+      "mark": {"type": "line", "point": {"filled": true, "size": 65}, "color": "#f59e0b", "strokeWidth": 2.5},
+      "encoding": {
+        "x": {"field": "customer_region", "type": "nominal"},
+        "y": {"field": "sales_orders", "type": "quantitative", "title": "订单数"},
+        "tooltip": [
+          {"field": "customer_region", "type": "nominal", "title": "区域"},
+          {"field": "sales_orders", "type": "quantitative", "title": "订单数", "format": ",.0f"}
+        ]
+      }
+    }
   ],
   "resolve": {"scale": {"y": "independent"}}
 }
 ```
 
-## 分面图（facet）
-按维度拆分成多个小图：
-```json
-{
-  "mark": "bar",
-  "encoding": {
-    "x": {"field": "product", "type": "nominal"},
-    "y": {"field": "sales", "type": "quantitative"}
-  },
-  "facet": {"field": "region", "type": "nominal", "columns": 2}
-}
-```
-
-## 热力图（rect + color）
+### 模板 4：二维热力矩阵图（区域 × 渠道 / 区域 × 物料）
 ```json
 {
   "mark": "rect",
   "encoding": {
-    "x": {"field": "weekday", "type": "ordinal"},
-    "y": {"field": "hour", "type": "ordinal"},
-    "color": {"field": "value", "type": "quantitative"}
+    "x": {"field": "channel", "type": "nominal", "title": "渠道"},
+    "y": {"field": "customer_region", "type": "nominal", "title": "区域"},
+    "color": {"field": "value", "type": "quantitative", "title": "销售额", "scale": {"scheme": "tealblues"}},
+    "tooltip": [
+      {"field": "customer_region", "type": "nominal", "title": "区域"},
+      {"field": "channel", "type": "nominal", "title": "渠道"},
+      {"field": "value", "type": "quantitative", "title": "销售额", "format": ",.2f"}
+    ]
   }
 }
 ```
 
-## 约束
-- field 必须来自结果集真实列名，不可编造
-- 不写 data、不写业务数字（如具体的销售额值）
-- 布局数字合法（如 width、height、maxbins）
-- 非法 spec 会被校验拒绝，走兜底（原 renderChart 用 query_data 返回的 chart_type）
-- 嵌套结构（layer/facet/concat）中的 encoding.field 会被递归收集校验
+### 模板 5：分面对比图（按区域拆分各物料表现）
+```json
+{
+  "mark": {"type": "bar", "cornerRadiusEnd": 3},
+  "encoding": {
+    "y": {"field": "material", "type": "nominal", "sort": "-x", "title": null},
+    "x": {"field": "value", "type": "quantitative", "title": "销售额"},
+    "tooltip": [
+      {"field": "customer_region", "type": "nominal"},
+      {"field": "material", "type": "nominal"},
+      {"field": "value", "type": "quantitative", "format": ",.2f"}
+    ]
+  },
+  "facet": {"field": "customer_region", "type": "nominal", "columns": 2, "title": "分区域对比"}
+}
+```
+
+## 常见报错自纠
+- `field 不存在于结果列 [...]` → 直接对照返回里的 `columns` 字段替换（单指标查数时数值列名为 `value`，多指标时为指标英文名如 `sales_amount`）；
+- `spec 不得包含 data 字段` → 删除整个 `"data"` 键后重试。

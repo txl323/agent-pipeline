@@ -50,6 +50,28 @@ def semantic_version() -> str:
     return str(load_semantic().get("version", "unknown"))
 
 
+def semantic_labels() -> dict[str, str]:
+    """从 semantic_v1.yaml 动态构建 {英文key: 中文展示名} 映射（热重载，不暴露任何物理库表）。"""
+    sem = load_semantic()
+    labels: dict[str, str] = {"value": "指标数值"}
+    for sec in ("metrics", "dimensions"):
+        for k, v in (sem.get(sec) or {}).items():
+            if isinstance(v, dict) and v.get("name"):
+                labels[str(k)] = str(v["name"])
+    return labels
+
+
+def _default_db_for(ds: str = "") -> str:
+    """根据语义层 datasources 映射返回对应逻辑库名，兜底取首个配置库。"""
+    sem = load_semantic()
+    ds_map = sem.get("datasources") or {}
+    if ds and ds in ds_map:
+        return str(ds_map[ds])
+    if ds_map:
+        return str(next(iter(ds_map.values())))
+    return os.environ.get("DB_NAME", "sap_mock")
+
+
 def _db(database: str) -> pymysql.connections.Connection:
     return pymysql.connect(
         host=os.environ["DB_HOST"],
@@ -84,7 +106,7 @@ def _anchor_date() -> date:
     if _ANCHOR_CACHE and now - _ANCHOR_CACHE[0] < _ANCHOR_TTL_S:
         return _ANCHOR_CACHE[1]
     try:
-        with _db("sap_mock") as c, c.cursor() as cur:
+        with _db(_default_db_for("sales")) as c, c.cursor() as cur:
             cur.execute("SELECT MAX(order_date) FROM sap_sales_orders")
             row = cur.fetchone()
             if row and row[0]:
@@ -155,6 +177,18 @@ _DS_TABLE_PREFIX = {
 _FORMULA_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 
 
+def _ds_table_info(ds: str, sem: dict | None = None) -> tuple[str, str]:
+    """优先从 semantic_v1.yaml 的 metrics.table 动态推导表别名与表名，兜底 _DS_TABLE_PREFIX。"""
+    sem = sem or load_semantic()
+    for m in (sem.get("metrics") or {}).values():
+        if isinstance(m, dict) and m.get("datasource") == ds and m.get("table"):
+            t = str(m["table"]).strip()
+            parts = t.split()
+            alias = parts[-1] if len(parts) >= 2 else parts[0]
+            return alias + ".", t
+    return _DS_TABLE_PREFIX.get(ds, ("", ""))
+
+
 def _extract_custom_metrics(plan: dict) -> list[dict]:
     """提取自定义公式指标：支持 custom_metrics 列表或顶层 formula+datasource 简写。"""
     cm = plan.get("custom_metrics")
@@ -184,7 +218,7 @@ def _compile_formula(formula: str, ds: str, sem: dict) -> tuple[bool, str]:
     if depth != 0:
         return False, "formula 括号不配平"
 
-    prefix = _DS_TABLE_PREFIX.get(ds, ("", ""))[0]
+    prefix = _ds_table_info(ds, sem)[0]
     if not prefix:
         return False, f"未知数据源: {ds}"
 
@@ -262,7 +296,7 @@ def validate_plan(plan: dict) -> tuple[bool, str]:
             return False, f"未知指标: {metric}，可选: {list(sem['metrics'])}"
         dss.add(sem["metrics"][metric].get("datasource", ""))
     if plan.get("datasource"):
-        if plan["datasource"] not in _DS_TABLE_PREFIX:
+        if plan["datasource"] not in (sem.get("datasources") or _DS_TABLE_PREFIX):
             return False, f"未知 datasource: {plan['datasource']}，可选: {list(_DS_TABLE_PREFIX)}"
         dss.add(plan["datasource"])
     if len(dss) > 1:
@@ -361,7 +395,7 @@ def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[s
         base_table = m0["table"]
     else:
         ds = plan["datasource"]
-        base_table = _DS_TABLE_PREFIX[ds][1]
+        base_table = _ds_table_info(ds, sem)[1]
 
     def _dim_col(d: str) -> str:
         """维度物理列：支持字符串或按数据源映射的字典。"""
@@ -494,7 +528,7 @@ def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[s
 def explain_check(sql: str, params: list, ds: str) -> tuple[bool, str]:
     """EXPLAIN 成本护栏：全表扫描/扫描行数超阈值 -> 拦截。"""
     try:
-        with _db("sap_mock") as c, c.cursor() as cur:
+        with _db(_default_db_for(ds)) as c, c.cursor() as cur:
             cur.execute("EXPLAIN " + sql, params)
             rows = cur.fetchall()
     except Exception as e:  # noqa: BLE001
@@ -514,6 +548,37 @@ def explain_check(sql: str, params: list, ds: str) -> tuple[bool, str]:
 
 # ---------------- 只读执行 ----------------
 
+
+def _mask_sensitive(val):
+    if val is None:
+        return None
+    s = str(val)
+    if len(s) <= 4:
+        return "***"
+    if len(s) <= 8:
+        return s[:2] + "***" + s[-1:]
+    return s[:3] + "****" + s[-4:]
+
+
+def _apply_sensitive_mask(cols: list[str], rows: list[list], sem: dict | None = None) -> list[list]:
+    """按 semantic_v1.yaml 的 sensitive_columns 配置对结果列脱敏。"""
+    sem = sem or load_semantic()
+    sens = {str(c).lower() for c in (sem.get("sensitive_columns") or []) if c}
+    if not sens or not cols or not rows:
+        return rows
+    idxs = [i for i, c in enumerate(cols) if str(c).lower() in sens]
+    if not idxs:
+        return rows
+    out = []
+    for r in rows:
+        nr = list(r)
+        for i in idxs:
+            if i < len(nr):
+                nr[i] = _mask_sensitive(nr[i])
+        out.append(nr)
+    return out
+
+
 def execute_readonly(sql: str, params: list, ds: str) -> dict:
     """只读执行（SELECT 强校验），返回 {columns, rows, row_count, elapsed_ms}。"""
     if not re.match(r"^\s*SELECT\b", sql, re.I):
@@ -521,7 +586,7 @@ def execute_readonly(sql: str, params: list, ds: str) -> dict:
     t0 = time.time()
     # 空参数传 None：避免 pymysql 把 SQL 中的 %（如 LIKE '%xx%'）当格式化占位符
     exec_args = params if params else None
-    with _db("sap_mock") as c, c.cursor() as cur:
+    with _db(_default_db_for(ds)) as c, c.cursor() as cur:
         cur.execute(sql, exec_args)
         cols = [d[0] for d in cur.description]
         rows = cur.fetchmany(MAX_ROWS)
@@ -535,7 +600,7 @@ def execute_readonly(sql: str, params: list, ds: str) -> dict:
 
     return {
         "columns": cols,
-        "rows": [[_conv(v) for v in r] for r in rows],
+        "rows": _apply_sensitive_mask(cols, [[_conv(v) for v in r] for r in rows]),
         "row_count": len(rows),
         "elapsed_ms": int((time.time() - t0) * 1000),
     }
@@ -741,7 +806,14 @@ def query_lineage(ref: str) -> dict:
 
 # ---------------- 探索：查表结构（information_schema） ----------------
 
-ALLOWED_DATABASES = ("bom_system", "mdm_platform", "sap_mock")
+def _load_allowed_dbs() -> tuple[str, ...]:
+    env_dbs = os.environ.get("ALLOWED_DATABASES", "").strip()
+    if env_dbs:
+        return tuple(d.strip() for d in env_dbs.split(",") if d.strip())
+    return ("bom_system", "mdm_platform", "sap_mock")
+
+
+ALLOWED_DATABASES = _load_allowed_dbs()
 
 
 def explore_schema(database: str = "", table: str = "") -> dict:
@@ -835,7 +907,7 @@ def free_query(sql: str, params: list | None = None,
         if int(m.group(1)) > MAX_ROWS:
             sql = sql[:m.start()] + f"LIMIT {MAX_ROWS}"
     try:
-        with _db("sap_mock") as c, c.cursor() as cur:
+        with _db(_default_db_for()) as c, c.cursor() as cur:
             cur.execute("EXPLAIN " + sql, params if params else None)
             plan = cur.fetchall()
         total = sum(int(r[9] or 0) for r in plan)

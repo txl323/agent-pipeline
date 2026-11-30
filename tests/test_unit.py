@@ -40,7 +40,7 @@ def _install_stubs() -> None:
         m = types.ModuleType(mod_name)
         if mod_name == "langchain_core.messages":
             for cls in ("AIMessage", "HumanMessage", "SystemMessage", "ToolMessage"):
-                setattr(m, cls, type(cls, (), {}))
+                setattr(m, cls, type(cls, (), {"__init__": lambda self, content="", **kw: setattr(self, "content", content)}))
         elif mod_name == "langchain_openai":
             m.ChatOpenAI = type("ChatOpenAI", (), {})
         elif mod_name == "langgraph.graph":
@@ -161,20 +161,19 @@ def test_agent_cache_gate_and_async_plan():
     assert agent_lg._parse_plan_text('```json\n{"complex": true, "steps": ["步骤1"]}\n```') == {"complex": True, "steps": ["步骤1"]}
     assert agent_lg._parse_plan_text('{"complex": false}') is None
 
-    class FakeAsyncClient:
-        class chat:
-            class completions:
-                @staticmethod
-                async def create(**kw):
-                    return types.SimpleNamespace(
-                        choices=[types.SimpleNamespace(message=types.SimpleNamespace(content='{"complex": true, "steps": ["查销售额"]}'))]
-                    )
+    class FakePlanLLM:
+        async def ainvoke(self, msgs, config=None):
+            return types.SimpleNamespace(content='{"complex": true, "steps": ["查销售额"]}')
 
-    orig = agent_lg._async_client
-    agent_lg._async_client = lambda: FakeAsyncClient()
+    orig = agent_lg._plan_llm
+    agent_lg._plan_llm = lambda: FakePlanLLM()
     res = asyncio.run(agent_lg.generate_plan_async("复杂任务"))
-    agent_lg._async_client = orig
+    agent_lg._plan_llm = orig
     assert res == {"complex": True, "steps": ["查销售额"]}
+    # Verify AgentState holds checkpointer-serializable runtime fields
+    ann = agent_lg.AgentState.__annotations__
+    for field in ("loaded_skills", "chart_candidates", "last_query_result", "artifact_results", "report", "good_plan"):
+        assert field in ann, f"AgentState missing {field}"
 
 
 def test_export_csv_permission_passthrough():
@@ -400,6 +399,90 @@ def test_server_security_and_compression():
     server.KEEP_RECENT_CHARS = orig_keep
     assert all(m["role"] != "system" for m in out)
     assert out[-1]["content"] == "最新问题"
+
+
+
+def test_sensitive_mask_and_tool_labels():
+    masked = nlsql._apply_sensitive_mask(
+        ["customer", "phone", "amount"],
+        [["张三", "13812345678", 500]],
+        {"sensitive_columns": ["phone"]},
+    )
+    assert masked == [["张三", "138****5678", 500]]
+
+    lbl = agent_lg._human_tool_label("query_data", {"plan_json": '{"metrics":["sales_amount","sales_orders"],"dimensions":["customer_region"]}'})
+    assert "sales_amount" in lbl and "customer_region" in lbl
+    ok, sm = agent_lg._human_tool_summary("query_data", {"ok": True, "row_count": 5, "compare": {"type": "mom"}})
+    assert ok and "5 行" in sm and "同环比" in sm
+
+
+
+def test_final_polish_features():
+    # 1. Vega-Lite auto Chinese axis titles
+    res = {"columns": ["customer_region", "sales_amount"], "rows": [["华东", 480000]]}
+    spec = {"mark": "bar", "encoding": {"x": {"field": "customer_region", "type": "nominal"}, "y": {"field": "sales_amount", "type": "quantitative"}}}
+    out = vega_spec.validate_inject(spec, res)
+    assert out is not None
+    assert out["encoding"]["x"]["title"] == "客户区域"
+    assert out["encoding"]["y"]["title"] == "销售额"
+
+    # 2. Price-volume exact additive closure
+    pv = da_mod.analyze_price_volume(current_amount=1320, current_qty=110, previous_amount=1000, previous_qty=100)
+    assert pv["ok"]
+    assert round(pv["volume_effect"] + pv["price_effect"], 2) == pv["amount_delta"] == 320.0
+    assert pv["volume_effect"] == 100.0 and pv["price_effect"] == 220.0
+    assert pv["driver"] == "均价驱动为主"
+
+    # 3. Timeline SQL sanitization
+    san = agent_lg._sanitize_tool_args("free_query", {"sql": "SELECT * FROM sap_mock.sap_sales_orders", "draw": True})
+    assert "sap_mock" not in san["sql"] and san["draw"] is True
+
+
+
+def test_vega_dual_axis_tooltips():
+    res = {"columns": ["customer_region", "sales_amount", "sales_orders"], "rows": [["华东", 480000, 162]]}
+    dual = {
+        "layer": [
+            {"mark": "bar", "encoding": {"x": {"field": "customer_region", "type": "nominal"}, "y": {"field": "sales_amount", "type": "quantitative"}}},
+            {"mark": "line", "encoding": {"x": {"field": "customer_region", "type": "nominal"}, "y": {"field": "sales_orders", "type": "quantitative"}}},
+        ],
+        "resolve": {"scale": {"y": "independent"}},
+    }
+    out = vega_spec.validate_inject(dual, res)
+    assert out is not None
+    assert out["layer"][0]["mark"]["tooltip"] is True
+    assert out["layer"][1]["mark"]["tooltip"] is True
+    assert out["layer"][1]["mark"]["point"] is True
+    assert out["layer"][0]["encoding"]["y"]["title"] == "销售额"
+    assert out["layer"][1]["encoding"]["y"]["title"] == "订单数"
+
+
+
+def test_semantic_single_source_of_truth():
+    labels = nlsql.semantic_labels()
+    assert labels["sales_amount"] == "销售额" and labels["order_week"] == "周" and labels["value"] == "指标数值"
+
+    import sync_semantic
+    md = sync_semantic.generate_plan_schema(nlsql.load_semantic())
+    assert "动态读取实时业务库" in md
+    assert "custom_metrics" in md and "this_quarter" in md and "order_week" in md
+    assert "2025-12-01" not in md and "2026-10-24" not in md
+
+
+
+def test_tool_recovery_and_refusal_guard():
+    # 1. Generic tool recovery hints on failures/empty results
+    ws_hint = agent_lg._compress_tool_result("web_search", {"error": "无结果"})
+    assert "fetch_url" in ws_hint and "恢复提示" in ws_hint
+    fu_hint = agent_lg._compress_tool_result("fetch_url", "抓取失败: 403")
+    assert "恢复提示" in fu_hint
+    qd_hint = agent_lg._compress_tool_result("query_data", {"ok": False, "error": "未知指标"})
+    assert "恢复提示" in qd_hint
+
+    # 2. Premature refusal detector catches early "无法联网" before trying fetch_url
+    assert agent_lg._is_premature_refusal("抱歉，我无法联网获取实时信息。", [{"tool": "web_search"}])
+    assert not agent_lg._is_premature_refusal("抱歉，网页均无法访问。", [{"tool": "web_search"}, {"tool": "fetch_url"}])
+    assert not agent_lg._is_premature_refusal("华东销售额为 482,600。", [{"tool": "query_data"}])
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

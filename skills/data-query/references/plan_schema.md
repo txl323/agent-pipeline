@@ -61,26 +61,26 @@
 | 宏 | 含义 |
 |---|---|
 | last_month | 上一个自然月 |
-| this_month | 本自然月 |
+| this_month | 本自然月（截至数据最新日） |
 | last_7_days | 最近 7 天 |
 | last_30_days | 最近 30 天 |
 | all | 全部数据（默认） |
-| last_month_to_date | last_month_to_date |
+| last_month_to_date | 上月同期（同天数对齐） |
 | last_year_same_month | 去年同月同期 |
 | this_quarter | 本季度至今 |
 | last_quarter | 上个自然季度 |
 
-## 数据范围
-
-- 业务三库只读：bom_system / mdm_platform / sap_mock
-- 数据时间范围：2025-12-01 ~ 2026-11-26
-- 事实表：sap_mock.sap_sales_orders / sap_mock.sap_purchase_orders / sap_mock.sap_inventory
-
-## 扩展参数（多指标 / 排序 / TopN / 自定义区间 / 任意期对比）
+## 扩展参数（多指标 / 排序 / TopN / 自定义区间 / 任意期对比 / 动态公式）
 
 - `metrics`: 同数据源多指标数组（1~5 个），如 `["sales_amount", "sales_orders"]`（与单指标 `metric` 二选一）
-- `date_range`: 自定义起止日期 `["YYYY-MM-DD", "YYYY-MM-DD"]`（优先级高于 `time_macro`）
+- `date_range`: 自定义任意合法起止日期 `["YYYY-MM-DD", "YYYY-MM-DD"]`（优先级高于 `time_macro`）
 - `order_by`: `{"field": "<指标或维度>", "direction": "asc" | "desc"}`
 - `limit`: 整数 `1 ~ 10000`（配合 `order_by` 实现 Top N / 垫底排行）
 - `compare`: 支持 `"mom"` / `"yoy"` 或自定义对象 `{"current": [...], "previous": [...], "label": "..."}`
-- `custom_metrics` + `datasource`: 当用户描述了语义层未预设指标的计算方式后，按用户口径转为公式执行，如 `{"datasource": "sales", "custom_metrics": [{"name": "avg_order_value", "formula": "sales_amount / NULLIF(sales_orders, 0)"}], "dimensions": ["customer_region"]}`（支持安全聚合函数 `SUM/COUNT/AVG/MIN/MAX/ROUND/NULLIF/CASE WHEN`、四则运算、同源语义指标名及本表列 `so.*`/`po.*`/`inv.*`）
+- `custom_metrics` + `datasource`: 按用户确认后的算法转为安全聚合公式执行
+
+## 数据源概况（动态生成）
+
+- 只读业务库：bom_system / mdm_platform / sap_mock
+- 数据时间范围：动态读取实时业务库（不写死日期区间；不确定边界时调用 `table_stats` 实时探测）
+- 语义事实表：sap_mock.sap_inventory / sap_mock.sap_purchase_orders / sap_mock.sap_sales_orders
