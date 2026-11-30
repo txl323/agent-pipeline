@@ -449,17 +449,17 @@ async def run_sql(req: ChatRequest) -> dict:
 
 
 # ---------------- 确认门（阶段③）：待确认请求注册表 ----------------
-_PENDING_CONFIRMS: dict[str, asyncio.Event] = {}
+_PENDING_CONFIRMS: dict[str, dict] = {}
 _CONFIRM_TIMEOUT = 180  # 秒：用户最长应答时间，超时视为拒绝
 
 
 @app.post("/api/confirm", dependencies=[Depends(_require_auth)])
 async def confirm(req: ConfirmRequest) -> dict:
-    ev = _PENDING_CONFIRMS.get(req.confirm_id)
-    if ev is None:
+    entry = _PENDING_CONFIRMS.get(req.confirm_id)
+    if entry is None:
         raise HTTPException(404, "确认请求不存在或已过期")
-    ev.approved = bool(req.approved)
-    ev.set()
+    entry["approved"] = bool(req.approved)
+    entry["event"].set()
     return {"ok": True}
 
 

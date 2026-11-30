@@ -520,12 +520,15 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     "sem_ver": result.get("sem_ver", ""),
                     "chart_type": result.get("chart_type", "auto"),
                 })
-                # 同步更新最近成功查询结果槽位（供 validate_inject 显式取数）并记录非空日志
+            # 查询结果槽位（职责独立于自动出图）：任何成功查询（含 draw=false 的中间步骤）
+            # 都记录完整结果，供 validate_inject 取数；出不出默认图仍由上面的 chart_candidate 控制
+            if (fname in ("query_data", "free_query") and isinstance(result, dict)
+                    and result.get("ok") and result.get("row_count", 0) > 1):
                 last_query_result.clear()
                 last_query_result.update({
                     "columns": result.get("columns", []),
                     "rows": result.get("rows", [])[:100],
-                    "row_count": rc,
+                    "row_count": result.get("row_count", 0),
                 })
                 _log.info("chart: 查询结果槽位已更新 columns=%d rows=%d",
                           len(last_query_result["columns"]), len(last_query_result["rows"]))
