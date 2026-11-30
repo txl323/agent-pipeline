@@ -8,15 +8,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import secrets
 import time
 import uuid
 
 import pymysql
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from agent_lg import SYSTEM_PROMPT, run_agent_stream, list_state_history
@@ -26,7 +29,47 @@ load_dotenv()
 app = FastAPI(title="Agent Pipeline")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+app.mount("/vendor", StaticFiles(directory=os.path.join(BASE_DIR, "web", "vendor")), name="vendor")
 MAX_SESSIONS = 50
+
+
+# ---------------- 简单登录系统 ----------------
+# 账号从环境变量读取（.env）：AUTH_USER + AUTH_PASS_HASH（agent-lg:密码 的 SHA256，不存明文）
+_AUTH_USER = os.environ.get("AUTH_USER", "")
+_AUTH_PASS_HASH = os.environ.get("AUTH_PASS_HASH", "")
+_TOKENS: dict[str, float] = {}
+_TOKEN_TTL = 24 * 3600
+
+
+def _require_auth(authorization: str = Header(default="")) -> str:
+    """校验 Bearer token；未配置账号时鉴权不启用（放行）。"""
+    if not (_AUTH_USER and _AUTH_PASS_HASH):
+        return ""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "未登录或登录已过期")
+    token = authorization[7:]
+    expire = _TOKENS.get(token)
+    if expire is None or expire < time.time():
+        _TOKENS.pop(token, None)
+        raise HTTPException(401, "未登录或登录已过期")
+    return token
+
+
+class LoginRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+@app.post("/api/login")
+def login(req: LoginRequest) -> dict:
+    if not (_AUTH_USER and _AUTH_PASS_HASH):
+        return {"ok": True, "token": "", "expires_in": 0}
+    pass_hash = hashlib.sha256(("agent-lg:" + req.password).encode()).hexdigest()
+    if req.username != _AUTH_USER or pass_hash != _AUTH_PASS_HASH:
+        raise HTTPException(401, "用户名或密码错误")
+    token = secrets.token_hex(16)
+    _TOKENS[token] = time.time() + _TOKEN_TTL
+    return {"ok": True, "token": token, "expires_in": _TOKEN_TTL}
 
 
 class ChatRequest(BaseModel):
@@ -315,7 +358,7 @@ def index() -> FileResponse:
     return FileResponse(path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 
-@app.get("/api/conversations")
+@app.get("/api/conversations", dependencies=[Depends(_require_auth)])
 def list_conversations() -> dict:
     items = []
     for row in list_sessions():
@@ -332,7 +375,7 @@ def list_conversations() -> dict:
     return {"conversations": items}
 
 
-@app.delete("/api/conversations/{sid}")
+@app.delete("/api/conversations/{sid}", dependencies=[Depends(_require_auth)])
 def delete_conversation(sid: str) -> dict:
     """删除会话：清理 sessions/messages/evidence/plans 全部记录。"""
     def op(conn):
@@ -348,7 +391,7 @@ def delete_conversation(sid: str) -> dict:
     return {"ok": True, "deleted": sid}
 
 
-@app.get("/api/conversations/{sid}/messages")
+@app.get("/api/conversations/{sid}/messages", dependencies=[Depends(_require_auth)])
 def get_messages(sid: str) -> dict:
     data = load_session(sid)
     if not data:
@@ -378,7 +421,7 @@ def _load_free_query():
     return _free_query_fn
 
 
-@app.post("/api/sql")
+@app.post("/api/sql", dependencies=[Depends(_require_auth)])
 async def run_sql(req: ChatRequest) -> dict:
     """SQL 直执行：跳过 NL 解析，直接执行 SELECT（复用 free_query 五重守门）。
 
@@ -410,7 +453,7 @@ _PENDING_CONFIRMS: dict[str, asyncio.Event] = {}
 _CONFIRM_TIMEOUT = 180  # 秒：用户最长应答时间，超时视为拒绝
 
 
-@app.post("/api/confirm")
+@app.post("/api/confirm", dependencies=[Depends(_require_auth)])
 async def confirm(req: ConfirmRequest) -> dict:
     ev = _PENDING_CONFIRMS.get(req.confirm_id)
     if ev is None:
@@ -420,13 +463,13 @@ async def confirm(req: ConfirmRequest) -> dict:
     return {"ok": True}
 
 
-@app.get("/api/history/{sid}")
+@app.get("/api/history/{sid}", dependencies=[Depends(_require_auth)])
 async def history(sid: str) -> dict:
     """状态回放：列出会话线程的 LangGraph 检查点历史。"""
     return {"thread_id": sid, "history": await list_state_history(sid)}
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", dependencies=[Depends(_require_auth)])
 async def chat(req: ChatRequest) -> StreamingResponse:
     sid = req.session_id
     data = load_session(sid) if sid else None

@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Agent Pipeline</title>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<script src="/vendor/vega.min.js"></script>
+<script src="/vendor/vega-lite.min.js"></script>
+<script src="/vendor/vega-embed.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -181,6 +184,15 @@
 </style>
 </head>
 <body>
+<div id="loginOverlay" style="display:none;position:fixed;inset:0;z-index:9999;background:var(--bg,#f4f5f9);align-items:center;justify-content:center;">
+  <div style="width:300px;padding:32px 28px;background:var(--panel,#fff);border:1px solid var(--border,#e5e7f0);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.08);">
+    <div style="font-size:17px;font-weight:600;margin-bottom:18px;color:var(--text,#333);">Agent Pipeline 登录</div>
+    <input id="loginUser" placeholder="用户名" style="width:100%;box-sizing:border-box;padding:9px 12px;margin-bottom:10px;border:1px solid var(--border-2,#dcdce6);border-radius:8px;font-size:14px;">
+    <input id="loginPass" type="password" placeholder="密码" style="width:100%;box-sizing:border-box;padding:9px 12px;margin-bottom:14px;border:1px solid var(--border-2,#dcdce6);border-radius:8px;font-size:14px;">
+    <button id="loginBtn" style="width:100%;padding:9px 0;border:none;border-radius:8px;background:var(--primary,#5b6cff);color:#fff;font-size:14px;cursor:pointer;">登录</button>
+    <div id="loginErr" style="color:#d33;font-size:12px;margin-top:10px;min-height:16px;"></div>
+  </div>
+</div>
 <div id="sidebar">
   <div class="brand">Agent Pipeline</div>
   <button id="newchat">＋ 新建对话</button>
@@ -208,6 +220,37 @@
   </div>
 </div>
 <script>
+// ---- 简单登录系统 ----
+const loginOverlay = document.getElementById('loginOverlay');
+const loginErr = document.getElementById('loginErr');
+let authToken = localStorage.getItem('agent_token') || '';
+function authFetch(url, opts) {
+  opts = opts || {};
+  const headers = Object.assign({}, opts.headers || {}, authToken ? {'Authorization': 'Bearer ' + authToken} : {});
+  return fetch(url, Object.assign({}, opts, {headers: headers})).then(function (resp) {
+    if (resp.status === 401 && authToken) {
+      authToken = '';
+      try { localStorage.removeItem('agent_token'); } catch (e) {}
+      loginOverlay.style.display = 'flex';
+    }
+    return resp;
+  });
+}
+document.getElementById('loginBtn').addEventListener('click', async function () {
+  const u = document.getElementById('loginUser').value.trim();
+  const p = document.getElementById('loginPass').value;
+  loginErr.textContent = '';
+  try {
+    const resp = await fetch('api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({username: u, password: p})});
+    const data = await resp.json();
+    if (!resp.ok) { loginErr.textContent = data.detail || '登录失败'; return; }
+    authToken = data.token || '';
+    try { localStorage.setItem('agent_token', authToken); } catch (e) {}
+    loginOverlay.style.display = 'none';
+    startApp();
+  } catch (e) { loginErr.textContent = '网络错误: ' + e.message; }
+});
+document.getElementById('loginPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('loginBtn').click(); });
 // ---- 主题切换 ----
 const themeToggle = document.getElementById('themeToggle');
 function applyTheme(t) {
@@ -273,7 +316,7 @@ function delConv(id, ev) {
   renderChat();
   // 同步删除服务端会话（含消息/证据/计划），避免刷新后复现
   if (target && target.sid) {
-    fetch('api/conversations/' + target.sid, { method: 'DELETE' })
+    authFetch('api/conversations/' + target.sid, { method: 'DELETE' })
       .catch(() => {});
   }
 }
@@ -532,7 +575,7 @@ async function send() {
   curThinking = null; curTool = null; curAI = null; curPlanEl = null;
 
   try {
-    const resp = await fetch('api/chat', {
+    const resp = await authFetch('api/chat', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({session_id: c.sid, message: text, mode, auto_approve_readonly: roAuto}),
@@ -661,7 +704,7 @@ async function send() {
             ok.disabled = no.disabled = true;
             ok.style.opacity = no.style.opacity = .5;
             st.textContent = (approved ? '✓ 已允许' : '✗ 已拒绝') + '（' + payload.tool + '）';
-            fetch('api/confirm', {method: 'POST', headers: {'Content-Type': 'application/json'},
+            authFetch('api/confirm', {method: 'POST', headers: {'Content-Type': 'application/json'},
               body: JSON.stringify({confirm_id: payload.confirm_id, approved})});
           };
           ok.addEventListener('click', () => done(true));
@@ -779,8 +822,16 @@ async function send() {
   busy = false; sendBtn.disabled = false; input.focus();
 }
 
-// ---------- 图表渲染：按数据形态自动选型 ----------
+// ---------- 图表渲染：Vega-Lite 优先，ECharts 兜底 ----------
 function renderChart(el, payload) {
+  // Vega-Lite 路径：后端 validate_inject 已注入数据（spec.data.values 为行转对象后的结构）
+  if (payload.vega_spec && typeof payload.vega_spec === 'object') {
+    if (typeof vegaEmbed === 'undefined') { el.textContent = 'Vega-Embed 未加载'; return; }
+    vegaEmbed(el, payload.vega_spec, {actions: false}).catch(function () {
+      el.textContent = '图表渲染失败（Vega-Lite spec 校验未通过）';
+    });
+    return;
+  }
   if (typeof echarts === 'undefined') { el.textContent = 'ECharts 未加载'; return; }
   const chart = echarts.init(el);
   // ChartSpec 路径：后端已生成完整 option 时直接渲染（轻量 spec 模式）
@@ -927,7 +978,7 @@ input.addEventListener('input', () => {
 // ---------- 服务端会话恢复 ----------
 async function restoreFromServer() {
   try {
-    const resp = await fetch('api/conversations');
+    const resp = await authFetch('api/conversations');
     const data = await resp.json();
     convs = data.conversations.map(c => ({
       id: 's_' + c.session_id,
@@ -951,7 +1002,7 @@ async function restoreFromServer() {
 async function loadConvMessages(conv) {
   if (conv.loaded) return;
   try {
-    const resp = await fetch('api/conversations/' + conv.sid + '/messages');
+    const resp = await authFetch('api/conversations/' + conv.sid + '/messages');
     if (!resp.ok) { conv.loaded = true; return; }
     const data = await resp.json();
     conv.messages = data.messages.map(m => {
@@ -984,7 +1035,18 @@ renderChat = async function() {
 };
 
 // ---------- 初始化 ----------
-restoreFromServer();
+function startApp() {
+  if (startApp._done) return;
+  startApp._done = true;
+  restoreFromServer();
+}
+(function checkLogin() {
+  if (!authToken) { loginOverlay.style.display = 'flex'; return; }
+  authFetch('api/conversations').then(function (resp) {
+    if (resp.status === 401) { loginOverlay.style.display = 'flex'; return; }
+    startApp();
+  }).catch(function () { startApp(); });
+})();
 </script>
 </body>
 </html>

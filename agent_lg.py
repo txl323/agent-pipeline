@@ -29,6 +29,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 import skill_runtime as sr
 import nlsql
+import logging as _logging
+
+_log = _logging.getLogger("agent_lg")
 
 load_dotenv()
 # ---------------- LangGraph 状态能力（阶段③） ----------------
@@ -143,7 +146,7 @@ SYSTEM_PROMPT = """你是一个能干的智能助手，通过技能（skills）�
 4. 数据复用：同一会话内已查到的数据直接复用，严禁对同一数据反复查询；
 5. 失败处理：工具返回 ok=false 时，根据 error 提示修正后重试（换指标名/维度名/调整 SQL），不要原样重试；
 6. 歧义处理：用户问法有歧义时，先用选项式反问澄清，回复末尾加【待确认】标记；
-7. 画图规范：分布/趋势/占比/对比类多行数据 draw=true；结构/字段/单值/清单类 draw=false；中间步骤查询一律 draw=false；需要更合适图型（scatter/dual/stacked）或多图拆分时，先 load_skill 加载 chart 技能，用 validate_spec 校验轻量 spec（mark 六选一 + encoding 字段名必须是结果集真实列名，spec 不含任何数字），校验通过后用 build_option 生成图表；非法 spec 按错误提示修正后重试，仍非法走默认图型；
+7. 画图规范：分布/趋势/占比/对比类多行数据 draw=true；结构/字段/单值/清单类 draw=false；中间步骤查询一律 draw=false；用户明确要求图型（双轴/热力/箱线/facet 等）或说『画图』时，必须先 load_skill 加载 chart 技能，按其 SKILL.md 直接编写 Vega-Lite spec（encoding.field 必须是结果集真实列名；禁止写 data 字段和业务数据值；布局数字如 width/maxbins 合法），然后用 validate_inject 校验并注入数据生成图表；非法 spec 按错误提示修正后重试，仍非法走默认图型（无需 load_skill，系统按查询返回的 chart_type 兜底出图）；
 8. 导出门槛：export_csv 仅在用户消息中出现明确导出意图（导出/下载/保存文件/要 CSV/拿明细文件）时才可使用；用户只是想看数据时一律用 data-query 查询展示，禁止擅自导出文件；意图模糊时先反问确认；
 9. 回答规范：所有数字必须来自工具返回结果，严禁编造；结果已图表化展示时回复只写 3-5 句关键结论；对比类问题必须覆盖最高/最低/差距/异常；引用 URL 必须真实。结果 ≤ 20 行时必须逐项列全每一条，禁止用『第五名』『其余』『另一个』等模糊指代代替未列出的项。
 
@@ -208,8 +211,7 @@ _PARAM_SCHEMAS = {
     "export_csv": ({"sql": {"type": "string", "description": "SELECT 语句"},
                     "filename": {"type": "string", "description": "导出文件名（可选）"}}, ["sql"]),
     "load_skill": ({"skill_name": {"type": "string", "description": "要加载的技能名，如 data-query / web-search / export-csv"}}, ["skill_name"]),
-    "validate_spec": ({"spec_json": {"type": "string", "description": "轻量图表 spec JSON 字符串，格式：{\"charts\": [{\"mark\": \"bar\", \"encoding\": {\"x\": \"列名\", \"y\": [\"数值列\"]}}]}，mark 六选一 bar/pie/line/scatter/dual/stacked，encoding 字段名必须是结果集真实列名，spec 不含任何数字"}}, ["spec_json"]),
-    "build_option": ({"spec_json": {"type": "string", "description": "已通过 validate_spec 校验的轻量 spec JSON 字符串"}}, ["spec_json"]),
+    "validate_inject": ({"spec_json": {"type": "string", "description": "Vega-Lite spec JSON 字符串：必须含 mark/layer/facet/concat 之一，encoding.field 用结果集真实列名，禁止 data 字段与业务数据值，布局数字（width/maxbins 等）合法"}}, ["spec_json"]),
 }
 
 
@@ -329,6 +331,9 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     loaded_skills: set[str] = set()
     # 图表候选（统一出图：工具执行只暂存，验证通过/流程收尾后只发最后一张）
     chart_candidate: list[dict] = []
+    # 最近成功查询结果槽位（完整 columns/rows）：validate_inject 显式取数，
+    # 不依赖会被 clear() 的 chart_candidate，规避时序问题
+    last_query_result: dict = {}
 
     skill_list = "\n".join(f"- {sk.name}: {sk.description}" for sk in skills.values())
     system_text = SYSTEM_PROMPT.replace("{skill_list}", skill_list).replace("{skill_memory}", sr.memory_context())
@@ -463,17 +468,30 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     try:
                         if fname in ("query_data", "free_query"):
                             result = fn(**args, _ctx={"user_regions": user_regions, "sid": sid})
-                        elif fname in ("validate_spec", "build_option") and chart_candidate:
-                            # chart 技能：数据由系统注入暂存的查询结果（模型只出轻量 spec，不传数据）
-                            spec = json.loads(args.get("spec_json") or "{}")
-                            data = chart_candidate[-1]
-                            if fname == "validate_spec":
-                                ok, err = fn(spec, data.get("columns", []))
-                                result = {"ok": ok, "valid": ok, "error": err,
-                                          "columns": data.get("columns", [])}
+                        elif fname == "validate_inject":
+                            # chart 技能（Vega-Lite）：模型只出 spec（禁含 data/业务数值），
+                            # 系统从最近成功查询结果槽位显式取数注入（行转对象），不依赖 chart_candidate 时序
+                            if not last_query_result:
+                                _log.warning("chart: validate_inject 调用时查询结果槽位为空")
+                                result = {"ok": False, "valid": False,
+                                          "error": "无最近成功查询结果：请先执行 query_data/free_query（draw=true 且 row_count>1）再出图"}
                             else:
-                                chartspec = fn(spec, data)
-                                result = {"ok": True, **chartspec}
+                                try:
+                                    spec = json.loads(args.get("spec_json") or "{}")
+                                except Exception as e:  # noqa: BLE001
+                                    result = {"ok": False, "valid": False,
+                                              "error": f"spec_json 解析失败: {e}",
+                                              "columns": last_query_result.get("columns", [])}
+                                else:
+                                    injected = fn(spec, last_query_result)
+                                    if injected is None:
+                                        result = {"ok": False, "valid": False,
+                                                  "error": "spec 校验失败：含 data 字段、缺少 mark/layer/facet/concat 结构，或 encoding.field 不在结果集列中",
+                                                  "columns": last_query_result.get("columns", [])}
+                                    else:
+                                        result = {"ok": True, "valid": True,
+                                                  "vega_spec": injected,
+                                                  "columns": last_query_result.get("columns", [])}
                         else:
                             result = fn(**args)
                     except TypeError:
@@ -502,15 +520,29 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     "sem_ver": result.get("sem_ver", ""),
                     "chart_type": result.get("chart_type", "auto"),
                 })
-            if fname == "build_option" and isinstance(result, dict) and result.get("ok") and chart_candidate:
-                # ChartSpec 合并进当前候选：收尾只推最后一张（前端优先渲染 option，旧字段保留兼容）
-                chart_candidate[-1].update({
-                    "kind": result.get("kind", "echarts"),
-                    "chart_type": result.get("chart_type", ""),
-                    "title": result.get("title", ""),
-                    "option": result.get("option", {}),
-                    "data_ref": result.get("data_ref", ""),
+                # 同步更新最近成功查询结果槽位（供 validate_inject 显式取数）并记录非空日志
+                last_query_result.clear()
+                last_query_result.update({
+                    "columns": result.get("columns", []),
+                    "rows": result.get("rows", [])[:100],
+                    "row_count": rc,
                 })
+                _log.info("chart: 查询结果槽位已更新 columns=%d rows=%d",
+                          len(last_query_result["columns"]), len(last_query_result["rows"]))
+            if fname == "validate_inject" and isinstance(result, dict) and result.get("ok") and result.get("vega_spec"):
+                # Vega-Lite spec 合并进当前候选：收尾只推最后一张（前端优先 vegaEmbed，无 vega_spec 走 renderChart 兜底）
+                if chart_candidate:
+                    chart_candidate[-1].update({
+                        "kind": "vega",
+                        "vega_spec": result["vega_spec"],
+                    })
+                else:
+                    chart_candidate.append({
+                        "kind": "vega",
+                        "vega_spec": result["vega_spec"],
+                        "columns": result.get("columns", []),
+                    })
+                _log.info("chart: validate_inject 成功，vega_spec 已合并进图表候选")
             if fname == "query_data" and isinstance(result, dict) and result.get("ok") and not _good_plan:
                 _good_plan.append(str(args.get("plan_json") or ""))
             _collect_evidence(fname, args, result, evidences)
