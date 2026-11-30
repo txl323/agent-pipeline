@@ -391,7 +391,7 @@ function applyTheme(t) {
   try { localStorage.setItem('ap_theme', t); } catch (e) {}
   if (typeof canvasPane !== 'undefined' && canvasPane && canvasPane.classList.contains('open') && typeof renderCanvas === 'function') renderCanvas();
 }
-applyTheme((function () { try { return localStorage.getItem('ap_theme') || 'light'; } catch (e) { return 'light'; } })());
+// 主题初始化移至脚本末尾执行：canvasPane 在后段才声明，此处直接调用会触发 TDZ ReferenceError 中断整段脚本
 themeToggle.onclick = function () {
   applyTheme(document.body.classList.contains('dark') ? 'light' : 'dark');
 };
@@ -1882,6 +1882,7 @@ function startApp() {
   }).catch(() => {});
   restoreFromServer();
 }
+applyTheme((function () { try { return localStorage.getItem('ap_theme') || 'light'; } catch (e) { return 'light'; } })());
 (function checkLogin() {
   if (!authToken) { loginOverlay.style.display = 'flex'; return; }
   authFetch('api/conversations').then(function (resp) {
