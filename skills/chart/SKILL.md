@@ -1,6 +1,6 @@
 ---
 name: chart
-description: 图表生成技能。输入查询结果引用（artifact_ref）+ 自然语言图表诉求，输出 Vega-Lite 声明式 spec（不含 data/业务数据值），由代码校验并注入数据。需出图时使用。
+description: 高级定制图表技能（Vega-Lite）。仅在需要双轴图、热力图、箱线图、分面多图或用户明确要求定制图型/换图时加载；常规单指标柱/折/饼图由 query_data(draw=true) 自动渲染，无需加载本技能。
 ---
 # 图表生成技能（Vega-Lite）
 

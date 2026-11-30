@@ -1,4 +1,4 @@
-"""data-query 技能实现：通过数据查询服务（datasvc）访问业务库。
+"""data-query 技能实现：通过数据查询服务（datasvc）访问业务库，并支持 artifact_ref 复用检视。
 Agent 不直连数据库：SQL 编译、守门校验、执行全部是数据服务内部的实现细节。
 区域权限：由 agent 运行时通过内部 _ctx 参数注入（不在 LLM 工具 schema 中，
 LLM 无法伪造），经请求体 user_regions 字段传给数据服务。
@@ -67,3 +67,45 @@ def table_stats(database: str, table: str) -> dict:
         return _post("/q/stats", {"database": database, "table": table})
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"数据服务调用失败: {e}"}
+
+
+def inspect_result(artifact_ref: str, offset: int = 0, limit: int = 20,
+                   filter_col: str = "", filter_val: str = "",
+                   _ctx: dict | None = None) -> dict:
+    """按 artifact_ref 复用已有查询结果（分页/按列筛选，不重查数据库）。"""
+    ref = (artifact_ref or "").strip()
+    if not ref:
+        return {"ok": False, "error": "artifact_ref 不能为空"}
+    cached = ((_ctx or {}).get("artifact_results") or {}).get(ref)
+    if cached is not None:
+        data = cached
+    else:
+        try:
+            data = _get(f"/q/artifact/{ref}", {})
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"读取 artifact 失败: {e}"}
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return {"ok": False, "error": (data or {}).get("error", f"artifact 不存在: {ref}")}
+
+    cols = list(data.get("columns") or [])
+    rows = list(data.get("rows") or [])
+    if filter_col:
+        if filter_col not in cols:
+            return {"ok": False, "error": f"列 {filter_col} 不存在，可选列: {cols}"}
+        ci = cols.index(filter_col)
+        fv = str(filter_val or "").lower()
+        rows = [r for r in rows if ci < len(r) and fv in str(r[ci] if r[ci] is not None else "").lower()]
+
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(int(limit or 20), 100))
+    sliced = rows[offset:offset + limit]
+    return {
+        "ok": True,
+        "artifact_ref": ref,
+        "columns": cols,
+        "rows": sliced,
+        "matched_count": len(rows),
+        "offset": offset,
+        "limit": limit,
+        "row_count": len(sliced),
+    }

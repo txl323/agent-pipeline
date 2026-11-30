@@ -93,6 +93,13 @@ dimensions:
     join: ""
     applies_to: [sales]
     is_time: true
+  order_week:
+    name: 周
+    aliases: [按周, 每周, 周度, 周趋势]
+    column: "DATE_FORMAT(so.order_date, '%x-W%v')"
+    join: ""
+    applies_to: [sales]
+    is_time: true
   supplier:
     name: 供应商
     aliases: [供应商名, 供应商名称, 厂商]
@@ -129,6 +136,8 @@ time_macros:
   all: "macro:all"
   last_month_to_date: "macro:last_month_to_date"
   last_year_same_month: "macro:last_year_same_month"
+  this_quarter: "macro:this_quarter"
+  last_quarter: "macro:last_quarter"
 
 # 过滤字段白名单（LLM 只能引用这些字段做过滤）
 filter_fields:

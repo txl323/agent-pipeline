@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+import asyncio
 from typing import Any, Callable, TypedDict
 
 from dotenv import load_dotenv
@@ -61,14 +62,18 @@ _PLAN_CACHE: dict[str, dict] = {}
 _PLAN_CACHE_MAX = 100
 
 
-def _question_fingerprint(question: str) -> str:
-    """问题归一化指纹：仅保留中英文与数字，小写，截断 120 字符。"""
-    return re.sub(r"[^0-9A-Za-z一-龥]+", "", question).lower()[:120]
+def _question_fingerprint(question: str, user_regions: list[str] | None = None) -> str:
+    """问题归一化指纹：含区域权限隔离键，避免跨权限缓存串扰。"""
+    q_norm = re.sub(r"[^0-9A-Za-z一-龥]+", "", question).lower()[:120]
+    if not q_norm:
+        return ""
+    r_key = "*" if user_regions is None else ",".join(sorted(str(r) for r in user_regions))
+    return f"{r_key}::{q_norm}"
 
 
-def _plan_cache_lookup(question: str) -> str | None:
+def _plan_cache_lookup(question: str, user_regions: list[str] | None = None) -> str | None:
     """命中返回缓存的 plan_json（语义层版本不匹配视为未命中并清除）。"""
-    fp = _question_fingerprint(question)
+    fp = _question_fingerprint(question, user_regions)
     if not fp:
         return None
     entry = _PLAN_CACHE.get(fp)
@@ -80,8 +85,8 @@ def _plan_cache_lookup(question: str) -> str | None:
     return entry.get("plan_json")
 
 
-def _plan_cache_store(question: str, plan_json: str) -> None:
-    fp = _question_fingerprint(question)
+def _plan_cache_store(question: str, plan_json: str, user_regions: list[str] | None = None) -> None:
+    fp = _question_fingerprint(question, user_regions)
     if not fp or not plan_json:
         return
     if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
@@ -140,12 +145,12 @@ SYSTEM_PROMPT = """你是一个能干的智能助手，通过技能（skills）�
 【技能加载（重要）】调用任何技能的底层工具前，必须先调用 load_skill(skill_name) 加载该技能的 SKILL.md 正文（含参数契约、决策规则与失败处理）。未加载技能直接调用其底层工具会被系统拒绝。
 
 【技能使用规范】
-1. 按任务分类选技能：业务数据类 → data-query；外部信息类 → web-search；导出需求 → export-csv；闲聊/翻译 → 直接回答；
+1. 按任务分类选技能：业务取数 → data-query；归因/集中度/异常诊断 → data-analysis；定制复杂图 → chart；明确导出 → export-csv；结构化分析报告 → report-summary；外部公网信息 → web-search；闲聊/翻译 → 直接回答；
 2. 技能的详细用法在 load_skill 加载的 SKILL.md 正文中，调用工具时按其参数契约传参；
 3. 一次规划：回答前想清楚需要哪几个查询，一次规划好再执行，不要查一步看一步；
 4. 数据复用：同一会话内已查到的数据直接复用，严禁对同一数据反复查询；
 5. 失败处理：工具返回 ok=false 时，根据 error 提示修正后重试（换指标名/维度名/调整 SQL），不要原样重试；
-6. 歧义处理：用户问法有歧义时，先用选项式反问澄清，回复末尾加【待确认】标记；
+6. 歧义与未知指标处理：语义层已预设的指标、或用户已说明算法/本会话已确认过口径的指标，直接查询计算，严禁多余反问；仅当用户询问语义层未定义且口径未知的业务指标（如自定毛利率、复购率等）或问法存在真实歧义时，才先反问让用户描述计算公式（回复末尾加【待确认】），收到后立即自动计算并出数；
 7. 画图规范：分布/趋势/占比/对比类多行数据 draw=true；结构/字段/单值/清单类 draw=false；中间步骤查询一律 draw=false；用户明确要求图型（双轴/热力/箱线/facet 等）或说『画图』时，必须先 load_skill 加载 chart 技能，按其 SKILL.md 直接编写 Vega-Lite spec（encoding.field 必须是结果集真实列名；禁止写 data 字段和业务数据值；布局数字如 width/maxbins 合法），然后用 validate_inject 校验并注入数据生成图表；非法 spec 按错误提示修正后重试，仍非法走默认图型（无需 load_skill，系统按查询返回的 chart_type 兜底出图）；
 8. 导出门槛：export_csv 仅在用户消息中出现明确导出意图（导出/下载/保存文件/要 CSV/拿明细文件）时才可使用；用户只是想看数据时一律用 data-query 查询展示，禁止擅自导出文件；意图模糊时先反问确认；
 9. 回答规范：所有数字必须来自工具返回结果，严禁编造；结果已图表化展示时回复只写 3-5 句关键结论；对比类问题必须覆盖最高/最低/差距/异常；引用 URL 必须真实。结果 ≤ 20 行时必须逐项列全每一条，禁止用『第五名』『其余』『另一个』等模糊指代代替未列出的项。
@@ -178,10 +183,13 @@ def _build_skill_tools(skills: dict) -> tuple[list[dict], dict, dict]:
             funcs = sk.load_scripts()
         except Exception:  # noqa: BLE001
             continue
+        _INTERNAL_HELPERS = {"validate_inject_detail", "validate_public_url"}
         for fname, fn in funcs.items():
             if fname in registry:
                 continue
             registry[fname] = fn
+            if fname in _INTERNAL_HELPERS:
+                continue
             skill_of[fname] = sk.name
             tools.append({
                 "type": "function",
@@ -195,7 +203,7 @@ def _build_skill_tools(skills: dict) -> tuple[list[dict], dict, dict]:
 
 
 _PARAM_SCHEMAS = {
-    "query_data": ({"plan_json": {"type": "string", "description": "Plan JSON 字符串，格式：{\"metric\": \"sales_amount\", \"dimensions\": [\"customer_region\"], \"filters\": [...], \"time_macro\": \"all\"}"},
+    "query_data": ({"plan_json": {"type": "string", "description": "Plan JSON 字符串，支持 metric / metrics、custom_metrics([{name,formula}])+datasource(按用户确认后的计算公式执行)、dimensions、filters、time_macro、date_range、order_by、limit、compare"},
                     "draw": {"type": "boolean", "description": "是否生成图表"},
                     "chart_type": {"type": "string", "enum": ["bar", "pie", "line", "scatter", "dual", "stacked", "auto"]}}, ["plan_json"]),
     "free_query": ({"sql": {"type": "string", "description": "SELECT 语句，表带库名前缀如 sap_mock.sap_sales_orders"},
@@ -208,10 +216,34 @@ _PARAM_SCHEMAS = {
     "web_search": ({"query": {"type": "string", "description": "搜索关键词"},
                     "max_results": {"type": "integer"}}, ["query"]),
     "fetch_url": ({"url": {"type": "string", "description": "网页地址"}}, ["url"]),
-    "export_csv": ({"sql": {"type": "string", "description": "SELECT 语句"},
-                    "filename": {"type": "string", "description": "导出文件名（可选）"}}, ["sql"]),
+    "export_csv": ({"artifact_ref": {"type": "string", "description": "已有查询结果引用 ID（推荐，零重查库直接导出）"},
+                    "plan_json": {"type": "string", "description": "语义层 Plan JSON（受限区域用户推荐）"},
+                    "sql": {"type": "string", "description": "SELECT 语句（受限用户请改用 artifact_ref 或 plan_json）"},
+                    "filename": {"type": "string", "description": "导出文件名（可选）"}}, []),
+    "inspect_result": ({"artifact_ref": {"type": "string", "description": "已有查询结果的 artifact_ref"},
+                        "offset": {"type": "integer", "description": "起始行偏移（默认 0）"},
+                        "limit": {"type": "integer", "description": "返回行数（默认 20，最大 100）"},
+                        "filter_col": {"type": "string", "description": "按列名过滤（可选）"},
+                        "filter_val": {"type": "string", "description": "过滤包含值（可选）"}}, ["artifact_ref"]),
+    "load_skill_resource": ({"skill_name": {"type": "string", "description": "技能名，如 data-query"},
+                             "rel_path": {"type": "string", "description": "相对路径，如 references/plan_schema.md"}}, ["skill_name", "rel_path"]),
+    "analyze_distribution": ({"artifact_ref": {"type": "string", "description": "已有查询结果的 artifact_ref"},
+                              "value_col": {"type": "string", "description": "数值列名（可选，留空自动识别）"},
+                              "dim_col": {"type": "string", "description": "维度列名（可选，留空自动识别）"},
+                              "top_n": {"type": "integer", "description": "头部/尾部展示条数（默认 5）"}}, ["artifact_ref"]),
+    "analyze_variance": ({"current_ref": {"type": "string", "description": "本期查询结果 artifact_ref"},
+                          "previous_ref": {"type": "string", "description": "对比期查询结果 artifact_ref"},
+                          "dim_col": {"type": "string", "description": "归因维度列名（可选）"},
+                          "value_col": {"type": "string", "description": "数值列名（可选）"},
+                          "top_n": {"type": "integer", "description": "Top 拉动/拖累项数量（默认 5）"}}, ["current_ref", "previous_ref"]),
+    "publish_report": ({"conclusion": {"type": "string", "description": "1-2 句核心总结论"},
+                        "findings": {"type": "array", "items": {"type": "string"}, "description": "关键发现列表"},
+                        "evidence": {"type": "array", "items": {"type": "string"}, "description": "真实数据证据列表"},
+                        "risks": {"type": "array", "items": {"type": "string"}, "description": "风险与口径局限列表（可选）"},
+                        "suggestions": {"type": "array", "items": {"type": "string"}, "description": "可执行业务建议列表（可选）"}}, ["conclusion", "findings", "evidence"]),
     "load_skill": ({"skill_name": {"type": "string", "description": "要加载的技能名，如 data-query / web-search / export-csv"}}, ["skill_name"]),
-    "validate_inject": ({"spec_json": {"type": "string", "description": "Vega-Lite spec JSON 字符串：必须含 mark/layer/facet/concat 之一，encoding.field 用结果集真实列名，禁止 data 字段与业务数据值，布局数字（width/maxbins 等）合法"}}, ["spec_json"]),
+    "validate_inject": ({"spec_json": {"type": "string", "description": "Vega-Lite spec JSON 字符串：必须含 mark/layer/facet/concat 之一，encoding.field 用结果集真实列名，禁止 data 字段与业务数据值，布局数字（width/maxbins 等）合法"},
+                         "artifact_ref": {"type": "string", "description": "可选：指定要绘图的查询结果 artifact_ref（默认使用最近一次成功查询结果）"}}, ["spec_json"]),
 }
 
 
@@ -326,6 +358,14 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     })
+    tools.append({
+        "type": "function",
+        "function": {
+            "name": "load_skill_resource",
+            "description": "第三层披露：按需读取技能 references/ 目录下的参考文档（如 references/plan_schema.md）。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    })
     _patch_tool_schemas(tools)
     # 已加载技能集合（门禁：未加载技能的底层工具拒绝执行）
     loaded_skills: set[str] = set()
@@ -334,6 +374,8 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     # 最近成功查询结果槽位（完整 columns/rows）：validate_inject 显式取数，
     # 不依赖会被 clear() 的 chart_candidate，规避时序问题
     last_query_result: dict = {}
+    artifact_results: dict[str, dict] = {}
+    report_holder: list[dict] = []
 
     skill_list = "\n".join(f"- {sk.name}: {sk.description}" for sk in skills.values())
     system_text = SYSTEM_PROMPT.replace("{skill_list}", skill_list).replace("{skill_memory}", sr.memory_context())
@@ -347,7 +389,7 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
 
     hist: list = [SystemMessage(content=system_text)]
     for m in messages:
-        content = (m.get("content") or "").split("<!--CHART:")[0].split("<!--REPORT:")[0].rstrip()
+        content = (m.get("content") or "").split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()
         if not content:
             continue
         hist.append(HumanMessage(content=content) if m.get("role") == "user" else AIMessage(content=content))
@@ -355,7 +397,7 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     # plan 缓存命中（阶段B）：注入已确认计划，跳过重新规划
     _last_question = next((m.get("content") or "" for m in reversed(messages)
                           if m.get("role") == "user"), "")
-    _cached_plan = _plan_cache_lookup(_last_question)
+    _cached_plan = _plan_cache_lookup(_last_question, user_regions)
     if _cached_plan:
         hist[0] = SystemMessage(content=hist[0].content +
             "\n【计划缓存】该问题此前已执行过查询计划且成功，直接复用（不要重新规划）：\n"
@@ -367,17 +409,35 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     # ---------------- 图节点 ----------------
 
     async def agent_node(state: AgentState) -> dict:
-        """agent 节点：LLM 流式决策。
-        节点内不再手写 thinking/reply emit：逐 token 由框架 messages 模式
-        （按 metadata['langgraph_node']=='agent_node' 过滤）路由。"""
+        """agent 节点：LLM 流式决策（带过程话术预缓冲与 reply_clear，消除前端闪烁）。"""
         tc_acc: dict[int, dict] = {}
         buffer = ""
+        pre_buf = ""
+        flushed_reply = False
+        has_tc = False
+        _PRE_BUF_LIMIT = 48
+        writer = get_stream_writer()
+
         async for chunk in llm.astream(state["messages"]):
+            tccs = getattr(chunk, "tool_call_chunks", None) or []
+            if tccs and not has_tc:
+                has_tc = True
+                if flushed_reply:
+                    writer(("reply_clear", {}))
+                    flushed_reply = False
+                pre_buf = ""
             if chunk.content:
                 buffer += chunk.content
-                # 逐 token 流式推送（custom 通道）：前端累积渲染，过程话术轮在 tool_start 时清空
-                get_stream_writer()(("reply", {"text": chunk.content}))
-            for tcc in (getattr(chunk, "tool_call_chunks", None) or []):
+                if not has_tc:
+                    if flushed_reply:
+                        writer(("reply", {"text": chunk.content}))
+                    else:
+                        pre_buf += chunk.content
+                        if len(pre_buf) >= _PRE_BUF_LIMIT:
+                            writer(("reply", {"text": pre_buf}))
+                            pre_buf = ""
+                            flushed_reply = True
+            for tcc in tccs:
                 idx = tcc.get("index") if tcc.get("index") is not None else 0
                 acc = tc_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
                 if tcc.get("id"):
@@ -386,6 +446,8 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     acc["name"] = tcc["name"]
                 if tcc.get("args"):
                     acc["args"] += tcc["args"]
+        if not has_tc and pre_buf:
+            writer(("reply", {"text": pre_buf}))
         norm = []
         for i, acc in sorted(tc_acc.items()):
             if not acc["name"]:
@@ -425,19 +487,32 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     args = {}
             get_stream_writer()(("tool_start", {"tool": fname, "args": args}))
             if fname == "load_skill":
-                # 渐进式披露第二层：按需加载技能正文
+                # 渐进式披露第二层：按需加载技能正文，并附带 references/ 清单（data-query 自动内联 plan_schema.md）
                 sname = str(args.get("skill_name", "")).strip()
                 try:
                     body = sr.load_skill_body(sname)
                     sk = skills.get(sname)
                     ver = sk.version if sk else "unknown"
+                    res_list = sr.list_skill_resources(sname)
+                    if sname == "data-query" and "references/plan_schema.md" in res_list:
+                        body = body + "\n\n---\n" + sr.load_skill_resource(sname, "references/plan_schema.md")
+                    elif res_list:
+                        body = body + "\n\n可用参考资源（可用 load_skill_resource 按需读取）: " + ", ".join(res_list)
                     loaded_skills.add(sname)
                     result = {"ok": True, "skill": sname, "version": ver, "body": body}
                     get_stream_writer()(("skill_loaded", {"skill": sname, "version": ver,
                                           "body_path": f"skills/{sname}/SKILL.md",
-                                          "resources": [f"skills/{sname}/SKILL.md"]}))
+                                          "resources": [f"skills/{sname}/SKILL.md"] + [f"skills/{sname}/{r}" for r in res_list]}))
                 except Exception as e:  # noqa: BLE001
                     result = {"ok": False, "error": f"技能加载失败: {e}"}
+            elif fname == "load_skill_resource":
+                sname = str(args.get("skill_name", "")).strip()
+                rpath = str(args.get("rel_path", "")).strip()
+                try:
+                    text = sr.load_skill_resource(sname, rpath)
+                    result = {"ok": True, "skill": sname, "rel_path": rpath, "content": text}
+                except Exception as e:  # noqa: BLE001
+                    result = {"ok": False, "error": f"资源读取失败: {e}"}
             elif skill_of.get(fname) and skill_of[fname] not in loaded_skills:
                 # 门禁：未加载技能的底层工具拒绝执行，引导模型先 load_skill
                 owner = skill_of[fname]
@@ -466,50 +541,68 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                                                     tool_call_id=str(tc.get("id") or f"call_{step}")))
                             continue
                     try:
-                        if fname in ("query_data", "free_query"):
-                            result = fn(**args, _ctx={"user_regions": user_regions, "sid": sid})
+                        _ctx = {"user_regions": user_regions, "sid": sid, "artifact_results": artifact_results}
+                        if fname in ("query_data", "free_query", "export_csv", "inspect_result", "analyze_distribution", "analyze_variance"):
+                            result = await asyncio.to_thread(fn, **args, _ctx=_ctx)
                         elif fname == "validate_inject":
-                            # chart 技能（Vega-Lite）：模型只出 spec（禁含 data/业务数值），
-                            # 系统从最近成功查询结果槽位显式取数注入（行转对象），不依赖 chart_candidate 时序
-                            if not last_query_result:
+                            target_ref = str(args.get("artifact_ref") or "").strip()
+                            target_res = artifact_results.get(target_ref) if target_ref else last_query_result
+                            if not target_res:
                                 _log.warning("chart: validate_inject 调用时查询结果槽位为空")
                                 result = {"ok": False, "valid": False,
-                                          "error": "无最近成功查询结果：请先执行 query_data/free_query（draw=true 且 row_count>1）再出图"}
+                                          "error": f"未找到可用查询结果（ref={target_ref or 'latest'}）：请先执行 query_data/free_query 再出图"}
                             else:
                                 try:
                                     spec = json.loads(args.get("spec_json") or "{}")
                                 except Exception as e:  # noqa: BLE001
                                     result = {"ok": False, "valid": False,
                                               "error": f"spec_json 解析失败: {e}",
-                                              "columns": last_query_result.get("columns", [])}
+                                              "columns": target_res.get("columns", [])}
                                 else:
-                                    injected = fn(spec, last_query_result)
+                                    detail_fn = registry.get("validate_inject_detail")
+                                    if detail_fn is not None:
+                                        injected, err_msg = detail_fn(spec, target_res)
+                                    else:
+                                        injected = fn(spec, target_res)
+                                        err_msg = "spec 校验失败：含 data 字段、缺少 mark/layer/facet/concat 结构，或 encoding.field 不在结果集列中"
                                     if injected is None:
                                         result = {"ok": False, "valid": False,
-                                                  "error": "spec 校验失败：含 data 字段、缺少 mark/layer/facet/concat 结构，或 encoding.field 不在结果集列中",
-                                                  "columns": last_query_result.get("columns", [])}
+                                                  "error": err_msg,
+                                                  "columns": target_res.get("columns", [])}
                                     else:
                                         result = {"ok": True, "valid": True,
                                                   "vega_spec": injected,
-                                                  "columns": last_query_result.get("columns", [])}
+                                                  "columns": target_res.get("columns", [])}
                         else:
-                            result = fn(**args)
+                            result = await asyncio.to_thread(fn, **args)
                     except TypeError:
                         try:
-                            result = fn(**args)
+                            result = await asyncio.to_thread(fn, **args)
                         except Exception as e:  # noqa: BLE001
                             result = {"ok": False, "error": f"执行失败: {e}"}
                     except Exception as e:  # noqa: BLE001
                         result = {"ok": False, "error": f"执行失败: {e}"}
             preview = json.dumps(result, ensure_ascii=False)[:200] if not isinstance(result, str) else result[:200]
             get_stream_writer()(("tool_end", {"tool": fname, "preview": preview}))
-            # 图表候选：查询成功且非单行且 draw 时暂存（不立即推送，避免被后续图替换导致忽快忽慢）
+            # 单行结果推送轻量 KPI 卡片事件（不进 chart_candidate，保持单值不出图契约）
+            if (fname in ("query_data", "free_query") and isinstance(result, dict)
+                    and result.get("ok") and result.get("row_count", 0) == 1):
+                get_stream_writer()(("kpi", {
+                    "columns": result.get("columns", []),
+                    "rows": result.get("rows", []),
+                    "row_count": 1,
+                    "sql": result.get("sql", ""),
+                    "sem_ver": result.get("sem_ver", ""),
+                    "compare": result.get("compare"),
+                }))
+            # 图表候选：按 artifact_ref 去重，支持一轮多图（最多保留 4 张）
             if (fname in ("query_data", "free_query") and isinstance(result, dict)
                     and result.get("ok") and result.get("draw", True)
                     and result.get("row_count", 0) > 1):
                 rc = result.get("row_count", 0)
-                chart_candidate.clear()  # 重绘/多轮查询只保留最后一张
-                chart_candidate.append({
+                aref = str(result.get("artifact_ref") or f"chart_{step}")
+                payload_c = {
+                    "artifact_ref": aref,
                     "columns": result.get("columns", []),
                     "rows": result.get("rows", [])[:100],
                     "row_count": rc,
@@ -519,9 +612,25 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     "sql": result.get("sql", ""),
                     "sem_ver": result.get("sem_ver", ""),
                     "chart_type": result.get("chart_type", "auto"),
-                })
+                }
+                idx_existing = next((i for i, c in enumerate(chart_candidate) if c.get("artifact_ref") == aref), -1)
+                if idx_existing >= 0:
+                    chart_candidate[idx_existing] = payload_c
+                else:
+                    chart_candidate.append(payload_c)
+                    if len(chart_candidate) > 4:
+                        del chart_candidate[:-4]
             # 查询结果槽位（职责独立于自动出图）：任何成功查询（含 draw=false 的中间步骤）
             # 都记录完整结果，供 validate_inject 取数；出不出默认图仍由上面的 chart_candidate 控制
+            if (fname in ("query_data", "free_query") and isinstance(result, dict)
+                    and result.get("ok") and result.get("artifact_ref")):
+                artifact_results[str(result["artifact_ref"])] = {
+                    "ok": True,
+                    "columns": result.get("columns", []),
+                    "rows": result.get("rows", []),
+                    "row_count": result.get("row_count", 0),
+                    "sql": result.get("sql", ""),
+                }
             if (fname in ("query_data", "free_query") and isinstance(result, dict)
                     and result.get("ok") and result.get("row_count", 0) > 1):
                 last_query_result.clear()
@@ -532,15 +641,20 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                 })
                 _log.info("chart: 查询结果槽位已更新 columns=%d rows=%d",
                           len(last_query_result["columns"]), len(last_query_result["rows"]))
+            if fname == "publish_report" and isinstance(result, dict) and result.get("ok") and result.get("report"):
+                report_holder.clear()
+                report_holder.append(result["report"])
+                get_stream_writer()(("report", result["report"]))
             if fname == "validate_inject" and isinstance(result, dict) and result.get("ok") and result.get("vega_spec"):
-                # Vega-Lite spec 合并进当前候选：收尾只推最后一张（前端优先 vegaEmbed，无 vega_spec 走 renderChart 兜底）
-                if chart_candidate:
-                    chart_candidate[-1].update({
-                        "kind": "vega",
-                        "vega_spec": result["vega_spec"],
-                    })
+                tref = str(args.get("artifact_ref") or "").strip()
+                tidx = next((i for i, c in enumerate(chart_candidate) if tref and c.get("artifact_ref") == tref), -1)
+                if tidx >= 0:
+                    chart_candidate[tidx].update({"kind": "vega", "vega_spec": result["vega_spec"]})
+                elif chart_candidate:
+                    chart_candidate[-1].update({"kind": "vega", "vega_spec": result["vega_spec"]})
                 else:
                     chart_candidate.append({
+                        "artifact_ref": tref or f"vega_{step}",
                         "kind": "vega",
                         "vega_spec": result["vega_spec"],
                         "columns": result.get("columns", []),
@@ -566,7 +680,8 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
         msgs = list(state["messages"])
         trace = list(state["trace"])
         try:
-            resp = await verify_llm.ainvoke([SystemMessage(content=_VERIFY_SYSTEM)] + msgs[-12:])
+            window = _build_verify_window(msgs, tail_n=12)
+            resp = await verify_llm.ainvoke([SystemMessage(content=_VERIFY_SYSTEM)] + window)
             text = (resp.content or "").strip()
         except Exception:  # noqa: BLE001
             text = ""
@@ -638,16 +753,31 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
     if snap is not None and getattr(snap, "values", None):
         final_state = snap.values
 
-    # 统一出图：验证通过/流程收尾后推送最终唯一一张图
-    if chart_candidate:
-        yield ("chart", chart_candidate[-1])
+    # 统一出图：按 artifact_ref 去重后输出本轮全部图表（上限 4 张；单查询仍恰好 1 张）
+    for cp in chart_candidate[-4:]:
+        yield ("chart", cp)
     # plan 缓存写入（阶段B）：本轮有成功计划且最终回复非空时缓存
     if _good_plan and final_state.get("final_reply"):
-        _plan_cache_store(_last_question, _good_plan[0])
+        _plan_cache_store(_last_question, _good_plan[0], user_regions)
     yield ("final", {"reply": final_state.get("final_reply", ""),
                      "steps": final_state.get("steps", 0),
                      "evidences": final_state.get("evidences", []),
-                     "trace": final_state.get("trace", []), "report": None})
+                     "trace": final_state.get("trace", []), "report": report_holder[-1] if report_holder else None})
+
+
+def _build_verify_window(msgs: list, tail_n: int = 12) -> list:
+    """构造验证窗口：确保原始用户问题不因长对话或 SKILL.md 截断而丢失。"""
+    tail = msgs[-tail_n:]
+    anchor = None
+    for m in reversed(msgs):
+        if isinstance(m, HumanMessage):
+            c = str(getattr(m, "content", "") or "")
+            if not c.startswith("（验证环节：") and not c.startswith("（计划调整："):
+                anchor = m
+                break
+    if anchor is not None and anchor not in tail:
+        return [anchor] + tail
+    return tail
 
 
 def _verify_passed(state: AgentState) -> bool:
@@ -656,17 +786,50 @@ def _verify_passed(state: AgentState) -> bool:
 
 
 def _client():
-    """兼容层：返回 OpenAI 客户端（server.py 历史压缩用）。"""
+    """兼容层：返回同步 OpenAI 客户端（历史压缩等同步路径用）。"""
     from openai import OpenAI
     return OpenAI(api_key=os.environ["DEEPSEEK_API_KEY"],
                   base_url=os.environ["DEEPSEEK_BASE_URL"])
 
 
+def _async_client():
+    """异步 OpenAI 客户端（供 FastAPI 异步路由非阻塞调用）。"""
+    from openai import AsyncOpenAI
+    return AsyncOpenAI(api_key=os.environ["DEEPSEEK_API_KEY"],
+                       base_url=os.environ["DEEPSEEK_BASE_URL"])
+
+
 _PLAN_SYSTEM = "你是任务规划师。判断任务复杂度：简单问题（单次查询/单次搜索/查天气/闲聊/翻译/单条数据统计）只回复 {\"complex\": false}；复杂任务（多工具组合/多阶段分析/跨库对比/导出报告）回复 {\"complex\": true, \"steps\": [\"步骤1\", \"步骤2\", ...]}，步骤 2-6 个，每步一句话，必须具体到要调用的工具和要处理的数据对象（如『查询 sap_sales_orders 各区域销售额』），禁止『明确需求』『整理结果』『汇总反馈』这类无信息量的模板步骤。只输出 JSON，不要其他内容。输出格式必须是 {\"complex\": false} 或 {\"complex\": true, \"steps\": [\"...\", ...]}，顶层只允许 complex 和 steps 两个键，禁止 task/analysis/plan 等其他结构。"
 
 
+def _parse_plan_text(text: str) -> dict | None:
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`\n")
+        if text.startswith("json"):
+            text = text[4:]
+    plan = json.loads(text)
+    if not isinstance(plan, dict):
+        return None
+    steps = plan.get("steps")
+    if not steps and isinstance(plan.get("plan"), list):
+        steps = []
+        for s in plan["plan"]:
+            if isinstance(s, str):
+                steps.append(s)
+            elif isinstance(s, dict):
+                steps.append(str(s.get("step") or s.get("description") or s.get("action") or "").strip())
+        steps = [s for s in steps if s]
+    complex_flag = plan.get("complex")
+    if complex_flag is None:
+        complex_flag = bool(steps)
+    if complex_flag and steps:
+        return {"complex": True, "steps": steps}
+    return None
+
+
 def generate_plan(task: str) -> dict | None:
-    """兼容层：任务规划（与原版 agent.py 逻辑一致）。"""
+    """同步任务规划（兼容 CLI/脚本调用）。"""
     try:
         client = _client()
         resp = client.chat.completions.create(
@@ -676,31 +839,23 @@ def generate_plan(task: str) -> dict | None:
             temperature=0.1,
             max_tokens=600,
         )
-        text = (resp.choices[0].message.content or "").strip()
-        if text.startswith("```"):
-            text = text.strip("`\n")
-            if text.startswith("json"):
-                text = text[4:]
-        plan = json.loads(text)
-        if not isinstance(plan, dict):
-            return None
-        # 容错：LLM 可能返回 {"plan": [{"step": ...}, ...]} 结构，提取步骤文本
-        steps = plan.get("steps")
-        if not steps and isinstance(plan.get("plan"), list):
-            steps = []
-            for s in plan["plan"]:
-                if isinstance(s, str):
-                    steps.append(s)
-                elif isinstance(s, dict):
-                    steps.append(str(s.get("step") or s.get("description") or s.get("action") or "").strip())
-            steps = [s for s in steps if s]
-        # complex 缺失时由 steps 存在性推断
-        complex_flag = plan.get("complex")
-        if complex_flag is None:
-            complex_flag = bool(steps)
-        if complex_flag and steps:
-            return {"complex": True, "steps": steps}
+        return _parse_plan_text(resp.choices[0].message.content or "")
+    except Exception:  # noqa: BLE001
         return None
+
+
+async def generate_plan_async(task: str) -> dict | None:
+    """异步任务规划（供 FastAPI 异步路由调用，不阻塞事件循环）。"""
+    try:
+        client = _async_client()
+        resp = await client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[{"role": "system", "content": _PLAN_SYSTEM},
+                      {"role": "user", "content": task}],
+            temperature=0.1,
+            max_tokens=600,
+        )
+        return _parse_plan_text(resp.choices[0].message.content or "")
     except Exception:  # noqa: BLE001
         return None
 

@@ -1,4 +1,4 @@
-"""export-csv 技能实现：查询结果导出为 CSV 文件。"""
+"""export-csv 技能实现：查询结果导出为 CSV 文件（支持 artifact_ref 零重查复用与区域权限透传）。"""
 
 from __future__ import annotations
 
@@ -9,20 +9,44 @@ _EXPORT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))))), "exports")
 
 
-def export_csv(sql: str, filename: str = "") -> dict:
-    """导出查询结果为 CSV 文件：SELECT SQL 经数据服务守门后执行，结果写入 exports/ 目录。"""
+def export_csv(sql: str = "", filename: str = "", plan_json: str = "",
+               artifact_ref: str = "", _ctx: dict | None = None) -> dict:
+    """导出查询结果为 CSV 文件：
+    1. 优先支持 artifact_ref（直接复用刚查出的结果，零重查库）；
+    2. 其次支持语义层 plan_json（自动下推区域权限）；
+    3. 最后支持 SELECT SQL（受限用户禁用）。
+    """
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "skills", "data-query", "scripts"))
-    from data_query import free_query
+    from data_query import free_query, query_data, _get
 
-    result = free_query(sql, "[]", draw=False)
-    if not isinstance(result, dict) or not result.get("ok"):
+    if artifact_ref:
+        ref = artifact_ref.strip()
+        cached = ((_ctx or {}).get("artifact_results") or {}).get(ref)
+        if cached is not None:
+            result = cached
+        else:
+            try:
+                result = _get(f"/q/artifact/{ref}", {})
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": f"读取 artifact 失败: {e}"}
+    elif plan_json:
+        result = query_data(plan_json, draw=False, _ctx=_ctx)
+    elif sql:
+        result = free_query(sql, "[]", draw=False, _ctx=_ctx)
+    else:
+        return {"ok": False, "error": "请提供 artifact_ref、plan_json 或 sql"}
+
+    if not isinstance(result, dict) or result.get("ok") is False:
         return {"ok": False, "error": (result or {}).get("error", "查询失败")}
     columns = result.get("columns", [])
     rows = result.get("rows", [])
+    if not columns:
+        return {"ok": False, "error": "无可导出的列数据"}
+
     if not filename:
-        m = re.search(r"from\s+([a-z_]+\.[a-z_0-9]+)", sql, re.I)
+        m = re.search(r"from\s+([a-z_]+\.[a-z_0-9]+)", result.get("sql", "") or sql, re.I)
         base = m.group(1).replace(".", "_") if m else "export"
         import datetime as _dt
         filename = f"{base}_{_dt.datetime.now():%Y%m%d_%H%M%S}.csv"
@@ -36,5 +60,6 @@ def export_csv(sql: str, filename: str = "") -> dict:
         w = csv.writer(f)
         w.writerow(columns)
         w.writerows(rows)
-    return {"ok": True, "file": f"exports/{filename}", "row_count": len(rows),
-            "columns": columns}
+    return {"ok": True, "file": f"exports/{filename}",
+            "download_url": f"/api/exports/{filename}",
+            "row_count": len(rows), "columns": columns}

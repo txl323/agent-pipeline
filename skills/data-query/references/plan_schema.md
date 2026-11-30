@@ -23,6 +23,7 @@
 | customer | 客户 | so.customer_name | sales | （无） |
 | order_date | 日期 | so.order_date | sales | （无，时间维度） |
 | order_month | 月份 | CONCAT(YEAR(so.order_date), '-', LPAD(MONTH(so.order_date), 2, '0')) | sales | （无，时间维度） |
+| order_week | 周 | DATE_FORMAT(so.order_date, '%x-W%v') | sales | （无，时间维度） |
 | supplier | 供应商 | po.supplier_name | purchase | （无） |
 | supplier_region | 供应商区域 | s.region | purchase | JOIN mdm_platform.md_suppliers s ON po.supplier_code = s.supplier_code |
 | warehouse | 仓库 | inv.warehouse | inventory | （无） |
@@ -65,10 +66,21 @@
 | last_30_days | 最近 30 天 |
 | all | 全部数据（默认） |
 | last_month_to_date | last_month_to_date |
-| last_year_same_month | last_year_same_month |
+| last_year_same_month | 去年同月同期 |
+| this_quarter | 本季度至今 |
+| last_quarter | 上个自然季度 |
 
 ## 数据范围
 
 - 业务三库只读：bom_system / mdm_platform / sap_mock
 - 数据时间范围：2025-12-01 ~ 2026-11-26
 - 事实表：sap_mock.sap_sales_orders / sap_mock.sap_purchase_orders / sap_mock.sap_inventory
+
+## 扩展参数（多指标 / 排序 / TopN / 自定义区间 / 任意期对比）
+
+- `metrics`: 同数据源多指标数组（1~5 个），如 `["sales_amount", "sales_orders"]`（与单指标 `metric` 二选一）
+- `date_range`: 自定义起止日期 `["YYYY-MM-DD", "YYYY-MM-DD"]`（优先级高于 `time_macro`）
+- `order_by`: `{"field": "<指标或维度>", "direction": "asc" | "desc"}`
+- `limit`: 整数 `1 ~ 10000`（配合 `order_by` 实现 Top N / 垫底排行）
+- `compare`: 支持 `"mom"` / `"yoy"` 或自定义对象 `{"current": [...], "previous": [...], "label": "..."}`
+- `custom_metrics` + `datasource`: 当用户描述了语义层未预设指标的计算方式后，按用户口径转为公式执行，如 `{"datasource": "sales", "custom_metrics": [{"name": "avg_order_value", "formula": "sales_amount / NULLIF(sales_orders, 0)"}], "dimensions": ["customer_region"]}`（支持安全聚合函数 `SUM/COUNT/AVG/MIN/MAX/ROUND/NULLIF/CASE WHEN`、四则运算、同源语义指标名及本表列 `so.*`/`po.*`/`inv.*`）

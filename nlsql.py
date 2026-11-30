@@ -65,30 +65,67 @@ def _db(database: str) -> pymysql.connections.Connection:
     )
 
 
-# ---------------- 时间宏展开（归编译器） ----------------
+# ---------------- 时间宏展开（归编译器，基于数据锚点日期） ----------------
 
-def _expand_time_macro(macro: str) -> tuple[str, str] | None:
-    """宏名 -> (start, end) 日期字符串。"""
-    today = date.today()
+_ANCHOR_CACHE: tuple[float, date] | None = None
+_ANCHOR_TTL_S = 300
+
+
+def _anchor_date() -> date:
+    """获取时间宏基准日：优先读 DATA_ANCHOR_DATE 环境变量，其次取业务库最新 order_date（缓存 5 分钟），兜底 date.today()。"""
+    env_d = os.environ.get("DATA_ANCHOR_DATE", "").strip()
+    if env_d:
+        try:
+            return date.fromisoformat(env_d)
+        except ValueError:
+            pass
+    global _ANCHOR_CACHE
+    now = time.time()
+    if _ANCHOR_CACHE and now - _ANCHOR_CACHE[0] < _ANCHOR_TTL_S:
+        return _ANCHOR_CACHE[1]
+    try:
+        with _db("sap_mock") as c, c.cursor() as cur:
+            cur.execute("SELECT MAX(order_date) FROM sap_sales_orders")
+            row = cur.fetchone()
+            if row and row[0]:
+                d = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0])[:10])
+                _ANCHOR_CACHE = (now, d)
+                return d
+    except Exception:  # noqa: BLE001
+        pass
+    return date.today()
+
+
+def _expand_time_macro(macro: str, anchor: date | None = None) -> tuple[str, str] | None:
+    """宏名 -> (start, end) 日期字符串（以数据最新日期为基准，避免跨月查空）。"""
+    today = anchor or _anchor_date()
     if macro == "all":
         return None
     if macro == "last_month":
-        first = today.replace(day=1) - timedelta(days=1)
-        last = first.replace(day=1)
-        return last.replace(day=1).isoformat(), first.isoformat()
+        last_day = today.replace(day=1) - timedelta(days=1)
+        return last_day.replace(day=1).isoformat(), last_day.isoformat()
     if macro == "this_month":
         return today.replace(day=1).isoformat(), today.isoformat()
     if macro == "last_7_days":
         return (today - timedelta(days=7)).isoformat(), today.isoformat()
     if macro == "last_30_days":
         return (today - timedelta(days=30)).isoformat(), today.isoformat()
+    if macro == "this_quarter":
+        q_month = ((today.month - 1) // 3) * 3 + 1
+        return today.replace(month=q_month, day=1).isoformat(), today.isoformat()
+    if macro == "last_quarter":
+        q_month = ((today.month - 1) // 3) * 3 + 1
+        cur_q_start = today.replace(month=q_month, day=1)
+        prev_q_end = cur_q_start - timedelta(days=1)
+        pq_month = ((prev_q_end.month - 1) // 3) * 3 + 1
+        return prev_q_end.replace(month=pq_month, day=1).isoformat(), prev_q_end.isoformat()
     if macro == "last_month_to_date":
-        # 上月同期：上月 1 日 ~ 上月与今天相同的日（日数超出上月天数时取上月最后一天）
+        # 上月同期：上月 1 日 ~ 上月与基准日相同的日（日数超出上月天数时取上月最后一天）
         month_end = today.replace(day=1) - timedelta(days=1)
         day = min(today.day, month_end.day)
         return month_end.replace(day=1).isoformat(), month_end.replace(day=day).isoformat()
     if macro == "last_year_same_month":
-        # 去年同期：去年同月 1 日 ~ 去年同月与今天相同的日（对齐天数，同比口径公平）
+        # 去年同期：去年同月 1 日 ~ 去年同月与基准日相同的日（对齐天数，同比口径公平）
         start = today.replace(year=today.year - 1, day=1)
         if start.month == 12:
             month_end = start.replace(year=start.year + 1, month=1, day=1) - timedelta(days=1)
@@ -99,24 +136,157 @@ def _expand_time_macro(macro: str) -> tuple[str, str] | None:
     return None
 
 
+
+# ---------------- 动态计算公式校验与编译（受控 Ad-hoc 公式） ----------------
+
+_FORMULA_ALLOWED_WORDS = {
+    "SUM", "COUNT", "AVG", "MIN", "MAX", "ROUND", "ABS", "COALESCE", "NULLIF",
+    "CASE", "WHEN", "THEN", "ELSE", "END", "DISTINCT", "AND", "OR", "NOT", "IS", "NULL",
+}
+_FORMULA_FORBIDDEN = re.compile(
+    r"(;|--|\/\*|\*\/|\x27|\x22|`|\b(select|from|where|union|join|into|having|limit|order|group|sleep|benchmark|load_file|outfile|insert|update|delete|drop|alter|create)\b)",
+    re.I,
+)
+_DS_TABLE_PREFIX = {
+    "sales": ("so.", "sap_sales_orders so"),
+    "purchase": ("po.", "sap_purchase_orders po"),
+    "inventory": ("inv.", "sap_inventory inv"),
+}
+_FORMULA_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+
+
+def _extract_custom_metrics(plan: dict) -> list[dict]:
+    """提取自定义公式指标：支持 custom_metrics 列表或顶层 formula+datasource 简写。"""
+    cm = plan.get("custom_metrics")
+    if isinstance(cm, list) and cm:
+        return [x for x in cm if isinstance(x, dict)]
+    if plan.get("formula"):
+        return [{"name": str(plan.get("metric_name") or "custom_value"), "formula": str(plan["formula"])}]
+    return []
+
+
+def _compile_formula(formula: str, ds: str, sem: dict) -> tuple[bool, str]:
+    """校验并展开计算公式：仅允许安全聚合函数、四则运算、同源语义指标名与白名单表前缀列。"""
+    f = (formula or "").strip()
+    if not f or len(f) > 300:
+        return False, "formula 不能为空且长度不得超过 300 字符"
+    if _FORMULA_FORBIDDEN.search(f):
+        return False, "formula 包含禁止的关键字或字符（禁止子查询/注释/引号/分号）"
+    # 括号配平检查
+    depth = 0
+    for ch in f:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False, "formula 括号不配平"
+    if depth != 0:
+        return False, "formula 括号不配平"
+
+    prefix = _DS_TABLE_PREFIX.get(ds, ("", ""))[0]
+    if not prefix:
+        return False, f"未知数据源: {ds}"
+
+    # 仅允许字母、数字、下划线、点、空格及算术/比较运算符
+    if not re.fullmatch(r"[A-Za-z0-9_.+\-*/(),<>=!\s]+", f):
+        return False, "formula 包含非法字符"
+
+    # 逐标识符校验与语义指标展开
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?|\d+(?:\.\d+)?|[+\-*/(),<>=!]+|\s+", f)
+    if "".join(tokens) != f:
+        return False, "formula 词法解析失败"
+
+    out_parts: list[str] = []
+    for tok in tokens:
+        if tok.isspace() or re.fullmatch(r"\d+(?:\.\d+)?|[+\-*/(),<>=!]+", tok):
+            out_parts.append(tok)
+            continue
+        if "." in tok:
+            if not tok.startswith(prefix):
+                return False, f"formula 列 {tok} 不属于当前数据源 {ds}（应以 {prefix} 开头）"
+            out_parts.append(tok)
+            continue
+        up = tok.upper()
+        if up in _FORMULA_ALLOWED_WORDS:
+            out_parts.append(up)
+            continue
+        if tok in sem["metrics"]:
+            mspec = sem["metrics"][tok]
+            if mspec.get("datasource") != ds:
+                return False, f"formula 引用的指标 {tok} 属于 {mspec.get('datasource')}，与当前数据源 {ds} 冲突"
+            out_parts.append(f"({mspec['sql']})")
+            continue
+        return False, f"formula 中包含未授权标识符: {tok}"
+
+    return True, "".join(out_parts)
+
+
 # ---------------- Plan 校验（白名单） ----------------
+
+def _extract_metrics(plan: dict) -> list[str]:
+    """统一提取指标列表：优先 metrics 列表，兼容单指标 metric。"""
+    ms = plan.get("metrics")
+    if isinstance(ms, list) and ms:
+        return [str(x) for x in ms]
+    m = plan.get("metric")
+    return [str(m)] if m else []
+
+
+def _valid_date_pair(val) -> bool:
+    if not isinstance(val, list) or len(val) != 2:
+        return False
+    try:
+        d0 = date.fromisoformat(str(val[0]))
+        d1 = date.fromisoformat(str(val[1]))
+        return d0 <= d1
+    except ValueError:
+        return False
+
 
 def validate_plan(plan: dict) -> tuple[bool, str]:
     """校验 LLM 输出的 Plan JSON 是否在语义层白名单内。"""
     sem = load_semantic()
     if not isinstance(plan, dict):
         return False, "plan 必须是 JSON 对象"
-    metric = plan.get("metric")
-    if not metric or metric not in sem["metrics"]:
-        return False, f"未知指标: {metric}，可选: {list(sem['metrics'])}"
-    m = sem["metrics"][metric]
-    ds = m.get("datasource", "")
+    metrics = _extract_metrics(plan)
+    custom_metrics = _extract_custom_metrics(plan)
+    if not metrics and not custom_metrics:
+        return False, f"缺少 metric/metrics 或 custom_metrics/formula，预设指标: {list(sem['metrics'])}"
+    if len(metrics) + len(custom_metrics) > 5:
+        return False, "单次最多查询 5 个指标"
+
+    dss = set()
+    for metric in metrics:
+        if metric not in sem["metrics"]:
+            return False, f"未知指标: {metric}，可选: {list(sem['metrics'])}"
+        dss.add(sem["metrics"][metric].get("datasource", ""))
+    if plan.get("datasource"):
+        if plan["datasource"] not in _DS_TABLE_PREFIX:
+            return False, f"未知 datasource: {plan['datasource']}，可选: {list(_DS_TABLE_PREFIX)}"
+        dss.add(plan["datasource"])
+    if len(dss) > 1:
+        return False, f"多指标查询要求同一数据源，当前混用: {sorted(dss)}"
+    if not dss:
+        return False, f"使用 custom_metrics/formula 时必须指定 datasource（{list(_DS_TABLE_PREFIX)}）"
+    ds = next(iter(dss))
+
+    custom_names = []
+    for cm in custom_metrics:
+        cname = str(cm.get("name") or "").strip()
+        if not cname or not _FORMULA_NAME_RE.match(cname):
+            return False, f"custom_metrics.name 非法: {cname}"
+        ok_f, res_f = _compile_formula(str(cm.get("formula") or ""), ds, sem)
+        if not ok_f:
+            return False, res_f
+        custom_names.append(cname)
+
     dims = plan.get("dimensions") or []
     for d in dims:
         if d not in sem["dimensions"]:
             return False, f"未知维度: {d}"
         if ds not in sem["dimensions"][d].get("applies_to", []):
-            return False, f"维度 {d} 不适用于指标 {metric}"
+            return False, f"维度 {d} 不适用于数据源 {ds}"
     for f in plan.get("filters") or []:
         field = f.get("field")
         if field not in sem["filter_fields"].get(ds, {}):
@@ -128,9 +298,52 @@ def validate_plan(plan: dict) -> tuple[bool, str]:
     tm = plan.get("time_macro")
     if tm and tm not in sem.get("time_macros", {}):
         return False, f"未知时间宏: {tm}"
+    dr = plan.get("date_range")
+    if dr is not None and not _valid_date_pair(dr):
+        return False, "date_range 必须是 ['YYYY-MM-DD', 'YYYY-MM-DD'] 且起始<=结束"
+
+    # order_by 校验
+    ob = plan.get("order_by")
+    if ob is not None:
+        if isinstance(ob, dict):
+            ob_field = ob.get("field")
+            ob_dir = str(ob.get("direction", "desc")).upper()
+        elif isinstance(ob, str):
+            parts = ob.strip().split()
+            ob_field = parts[0] if len(parts) == 2 else None
+            ob_dir = (parts[1] if len(parts) == 2 else parts[0]).upper()
+        else:
+            return False, "order_by 格式非法"
+        if ob_dir not in ("ASC", "DESC"):
+            return False, f"order_by.direction 仅支持 asc/desc，收到: {ob_dir}"
+        allowed_ob = set(metrics) | set(custom_names) | set(dims) | ({"value"} if (not plan.get("metrics") and not custom_metrics) else set())
+        if ob_field and ob_field not in allowed_ob:
+            return False, f"order_by.field 必须在已选指标或维度中: {sorted(allowed_ob)}"
+
+    # limit 校验
+    lim = plan.get("limit")
+    if lim is not None:
+        if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1 or lim > MAX_ROWS:
+            return False, f"limit 必须是 1~{MAX_ROWS} 的整数"
+
+    # compare 校验：mom / yoy / 自定义双期对象
     cp = plan.get("compare")
-    if cp and cp not in ("mom", "yoy"):
-        return False, f"未知 compare: {cp}，可选: mom(环比)/yoy(同比)"
+    if cp is not None:
+        if isinstance(cp, str):
+            if cp not in ("mom", "yoy"):
+                return False, f"未知 compare: {cp}，可选: mom/yoy 或自定义 {{current, previous}}"
+        elif isinstance(cp, dict):
+            for k in ("current", "previous"):
+                p = cp.get(k)
+                if not p:
+                    return False, f"自定义 compare 缺少 {k}"
+                if isinstance(p, str):
+                    if p not in sem.get("time_macros", {}):
+                        return False, f"compare.{k} 未知时间宏: {p}"
+                elif not _valid_date_pair(p):
+                    return False, f"compare.{k} 必须是合法时间宏或 ['YYYY-MM-DD', 'YYYY-MM-DD']"
+        else:
+            return False, "compare 必须是 mom/yoy 或 {current, previous} 对象"
     return True, ""
 
 
@@ -139,9 +352,16 @@ def validate_plan(plan: dict) -> tuple[bool, str]:
 def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[str, list, str]:
     """Plan -> (sql, params, datasource)。权限 region IN 由编译器注入，非 LLM 提供。"""
     sem = load_semantic()
-    metric = plan["metric"]
-    m = sem["metrics"][metric]
-    ds = m["datasource"]
+    metrics = _extract_metrics(plan)
+    custom_metrics = _extract_custom_metrics(plan)
+    multi = (isinstance(plan.get("metrics"), list) and bool(plan.get("metrics"))) or bool(custom_metrics)
+    if metrics:
+        m0 = sem["metrics"][metrics[0]]
+        ds = m0["datasource"]
+        base_table = m0["table"]
+    else:
+        ds = plan["datasource"]
+        base_table = _DS_TABLE_PREFIX[ds][1]
 
     def _dim_col(d: str) -> str:
         """维度物理列：支持字符串或按数据源映射的字典。"""
@@ -151,7 +371,23 @@ def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[s
         return col
 
     dims = plan.get("dimensions") or []
-    select_parts = [m["sql"] + " AS value"]
+    select_parts: list[str] = []
+    all_metric_names: list[str] = []
+    if multi:
+        for mn in metrics:
+            select_parts.append(f"{sem['metrics'][mn]['sql']} AS `{mn}`")
+            all_metric_names.append(mn)
+        for cm in custom_metrics:
+            cname = str(cm["name"]).strip()
+            _, expr = _compile_formula(str(cm["formula"]), ds, sem)
+            select_parts.append(f"({expr}) AS `{cname}`")
+            all_metric_names.append(cname)
+        default_metric_alias = f"`{all_metric_names[0]}`"
+    else:
+        select_parts = [sem["metrics"][metrics[0]]["sql"] + " AS value"]
+        all_metric_names = [metrics[0]]
+        default_metric_alias = "value"
+
     group_cols: list[str] = []
     for d in dims:
         col = _dim_col(d)
@@ -167,21 +403,19 @@ def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[s
     where: list[str] = []
     params: list = []
 
-    # 时间宏展开（归编译器）
+    # 自定义日期区间优先于时间宏
+    dr = plan.get("date_range")
     tm = plan.get("time_macro")
-    if tm:
-        rng = _expand_time_macro(tm)
-        if rng and ds in ("sales", "purchase"):
-            # 时间宏仅适用于带订单日期的数据源；inventory 为快照表（无 order_date），跳过
-            date_col = "so.order_date" if ds == "sales" else "po.order_date"
-            where.append(f"{date_col} BETWEEN %s AND %s")
-            params.extend(rng)
+    rng = tuple(dr) if dr else (_expand_time_macro(tm) if tm else None)
+    if rng and ds in ("sales", "purchase"):
+        date_col = "so.order_date" if ds == "sales" else "po.order_date"
+        where.append(f"{date_col} BETWEEN %s AND %s")
+        params.extend(rng)
 
     # 过滤条件（白名单列）
     for f in plan.get("filters") or []:
         spec = sem["filter_fields"][ds][f["field"]]
         col = spec["column"]
-        # 过滤列引用 JOIN 别名（如 c.region）时，按列前缀补齐对应 JOIN
         if "." in col:
             prefix = col.split(".")[0] + "."
             for dspec in sem["dimensions"].values():
@@ -222,22 +456,36 @@ def compile_sql(plan: dict, allowed_regions: list[str] | None = None) -> tuple[s
             where.append(f"{region_col} IN ({', '.join(['%s'] * len(allowed_regions))})")
             params.extend(allowed_regions)
 
-    sql = f"SELECT {', '.join(select_parts)} FROM {m['table']}"
+    sql = f"SELECT {', '.join(select_parts)} FROM {base_table}"
     if joins:
         sql += " " + " ".join(joins)
     if where:
         sql += " WHERE " + " AND ".join(where)
     if group_cols:
-        # 分组查询：LIMIT 收紧（图表场景足够）
         sql += " GROUP BY " + ", ".join(group_cols)
-        # 时间维度强制升序（趋势图正确时间轴），其余按指标降序
-        if "order_date" in (plan.get("dimensions") or []):
-            sql += " ORDER BY order_date ASC LIMIT 1000"
-        elif "order_month" in (plan.get("dimensions") or []):
-            sql += " ORDER BY order_month ASC LIMIT 1000"
+        ob = plan.get("order_by")
+        lim = int(plan.get("limit") or 1000)
+        if ob is not None:
+            if isinstance(ob, dict):
+                ob_field = ob.get("field")
+                ob_dir = str(ob.get("direction", "desc")).upper()
+            else:
+                parts = str(ob).strip().split()
+                ob_field = parts[0] if len(parts) == 2 else None
+                ob_dir = (parts[1] if len(parts) == 2 else parts[0]).upper()
+            if not ob_field:
+                ob_expr = default_metric_alias
+            elif ob_field in dims or (multi and ob_field in all_metric_names):
+                ob_expr = f"`{ob_field}`"
+            else:
+                ob_expr = default_metric_alias
+            sql += f" ORDER BY {ob_expr} {ob_dir} LIMIT {lim}"
         else:
-            sql += " ORDER BY value DESC LIMIT 1000"
-    # 无分组：单值查询，不需要 ORDER BY/LIMIT
+            time_dim = next((td for td in ("order_date", "order_week", "order_month") if td in dims), None)
+            if time_dim:
+                sql += f" ORDER BY `{time_dim}` ASC LIMIT {lim}"
+            else:
+                sql += f" ORDER BY {default_metric_alias} DESC LIMIT {lim}"
     return sql, params, ds
 
 
@@ -308,10 +556,24 @@ def run_plan(plan_json: str, allowed_regions: list[str] | None = None, sid: str 
     if not ok:
         return {"ok": False, "error": err}
     compare = plan.get("compare")
+    cur_period_spec = None
+    prev_period_spec = None
     if compare:
-        # 同环比：本期强制 this_month（至今），对比期在执行后追加查询
         plan = dict(plan)
-        plan["time_macro"] = "this_month"
+        if isinstance(compare, str):
+            cur_period_spec = "this_month"
+            prev_period_spec = "last_month_to_date" if compare == "mom" else "last_year_same_month"
+            plan["time_macro"] = cur_period_spec
+            plan.pop("date_range", None)
+        elif isinstance(compare, dict):
+            cur_period_spec = compare["current"]
+            prev_period_spec = compare["previous"]
+            if isinstance(cur_period_spec, list):
+                plan["date_range"] = cur_period_spec
+                plan.pop("time_macro", None)
+            else:
+                plan["time_macro"] = cur_period_spec
+                plan.pop("date_range", None)
     try:
         sql, params, ds = compile_sql(plan, allowed_regions)
     except PermissionError as e:
@@ -329,24 +591,41 @@ def run_plan(plan_json: str, allowed_regions: list[str] | None = None, sid: str 
         result["artifact_ref"] = save_result(result, sid)
     except Exception:  # noqa: BLE001
         pass
-    if compare:
-        prev_macro = "last_month_to_date" if compare == "mom" else "last_year_same_month"
+    if compare and prev_period_spec is not None:
         prev_plan = dict(plan)
-        prev_plan["time_macro"] = prev_macro
         prev_plan.pop("compare", None)
+        if isinstance(prev_period_spec, list):
+            prev_plan["date_range"] = prev_period_spec
+            prev_plan.pop("time_macro", None)
+        else:
+            prev_plan["time_macro"] = prev_period_spec
+            prev_plan.pop("date_range", None)
         prev = run_plan(json.dumps(prev_plan, ensure_ascii=False), allowed_regions=allowed_regions, sid=sid)
         if prev.get("ok"):
-            result["compare"] = _build_compare(compare, result, prev)
+            result["compare"] = _build_compare(compare, result, prev, plan, cur_period_spec, prev_period_spec)
         else:
-            result["compare"] = {"type": compare, "error": prev.get("error", "对比期查询失败")}
+            cname = compare if isinstance(compare, str) else "custom"
+            result["compare"] = {"type": cname, "error": prev.get("error", "对比期查询失败")}
     return result
 
 
-def _build_compare(compare_type: str, cur: dict, prev: dict) -> dict:
-    """两期结果按维度键对齐并计算增幅（代码侧计算，不依赖模型心算）。"""
-    dims = (cur.get("columns") or [])[1:]
-    cur_map = {tuple(r[1:]): r[0] for r in cur.get("rows", [])}
-    prev_map = {tuple(r[1:]): r[0] for r in prev.get("rows", [])}
+def _resolve_period_range(spec) -> list[str]:
+    if isinstance(spec, list):
+        return [str(spec[0]), str(spec[1])]
+    if isinstance(spec, str):
+        rng = _expand_time_macro(spec)
+        return list(rng) if rng else []
+    return []
+
+
+def _build_compare(compare_spec, cur: dict, prev: dict, plan: dict | None = None,
+                   cur_period_spec="this_month", prev_period_spec="last_month_to_date") -> dict:
+    """两期结果按维度键对齐并计算增幅（支持单/多指标及自定义双期对比）。"""
+    cols = cur.get("columns") or []
+    m_cnt = (len(_extract_metrics(plan)) + len(_extract_custom_metrics(plan))) if plan else 1
+    dims = cols[m_cnt:]
+    cur_map = {tuple(r[m_cnt:]): r[0] for r in cur.get("rows", [])}
+    prev_map = {tuple(r[m_cnt:]): r[0] for r in prev.get("rows", [])}
     keys = list(dict.fromkeys(list(cur_map) + list(prev_map)))
     rows = []
     for k in keys:
@@ -354,17 +633,23 @@ def _build_compare(compare_type: str, cur: dict, prev: dict) -> dict:
         p = prev_map.get(k)
         growth = round((c - p) / p * 100, 1) if (c is not None and p) else None
         rows.append(list(k) + [c, p, growth])
-    prev_macro = "last_month_to_date" if compare_type == "mom" else "last_year_same_month"
-    label = "上月同天数" if compare_type == "mom" else "去年同月同天数"
+    if isinstance(compare_spec, str):
+        ctype = compare_spec
+        label = "上月同天数" if compare_spec == "mom" else "去年同月同天数"
+        note = f"同期对齐口径：本月至今 vs {label}；growth_pct=(本期-上期)/上期×100，上期为 0/缺失时为 null"
+    else:
+        ctype = "custom"
+        label = str((compare_spec or {}).get("label") or "自定义双期对比")
+        note = f"{label}；growth_pct=(本期-上期)/上期×100，上期为 0/缺失时为 null"
     return {
-        "type": compare_type,
+        "type": ctype,
         "periods": {
-            "current": list(_expand_time_macro("this_month") or ()),
-            "previous": list(_expand_time_macro(prev_macro) or ()),
+            "current": _resolve_period_range(cur_period_spec),
+            "previous": _resolve_period_range(prev_period_spec),
         },
         "columns": list(dims) + ["current", "previous", "growth_pct"],
         "rows": rows,
-        "note": "同期对齐口径：本月至今 vs " + label + "；growth_pct=(本期-上期)/上期×100，上期为 0/缺失时为 null",
+        "note": note,
     }
 
 

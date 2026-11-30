@@ -54,13 +54,13 @@ def q_plan(req: PlanReq) -> dict:
         try:
             _pj = json.loads(req.plan_json) if isinstance(req.plan_json, str) else req.plan_json
             if (isinstance(_pj, dict)
-                    and any(d in (_pj.get("dimensions") or []) for d in ("order_date", "order_month"))
+                    and any(d in (_pj.get("dimensions") or []) for d in ("order_date", "order_week", "order_month"))
                     and result.get("chart_type") not in ("dual", "stacked", "scatter")):
                 result["chart_type"] = "line"
         except Exception:  # noqa: BLE001
             pass
         # artifact_ref：查询结果引用，供 chart 技能取数（轻量 spec 的输入）
-        result["artifact_ref"] = f"plan:{req.sid}:{int(time.time() * 1000) % 100000}"
+        result.setdefault("artifact_ref", f"plan:{req.sid}:{int(time.time() * 1000) % 100000}")
     return result
 
 
@@ -77,7 +77,7 @@ def q_sql(req: SqlReq) -> dict:
         result["draw"] = req.draw
         result["chart_type"] = req.chart_type if req.chart_type in ("bar", "pie", "line", "dual", "scatter", "stacked") else "auto"
         # artifact_ref：查询结果引用，供 chart 技能取数
-        result["artifact_ref"] = f"sql:{req.sid}:{int(time.time() * 1000) % 100000}"
+        result.setdefault("artifact_ref", f"sql:{req.sid}:{int(time.time() * 1000) % 100000}")
     return result
 
 
@@ -91,6 +91,12 @@ def q_schema(database: str = "", table: str = "") -> dict:
 def q_stats(req: StatsReq) -> dict:
     """表统计速查：行数/时间范围/维度基数。"""
     return nlsql.table_stats(req.database, req.table)
+
+
+@app.get("/q/artifact/{ref}")
+def q_artifact(ref: str) -> dict:
+    """按 artifact_ref 读取已保存的完整查询结果（追问/导出复用，不重查业务库）。"""
+    return nlsql.load_result(ref)
 
 
 @app.get("/healthz")

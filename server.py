@@ -37,22 +37,34 @@ MAX_SESSIONS = 50
 # 账号从环境变量读取（.env）：AUTH_USER + AUTH_PASS_HASH（agent-lg:密码 的 SHA256，不存明文）
 _AUTH_USER = os.environ.get("AUTH_USER", "")
 _AUTH_PASS_HASH = os.environ.get("AUTH_PASS_HASH", "")
-_TOKENS: dict[str, float] = {}
+_AUTH_USER_REGIONS_RAW = os.environ.get("AUTH_USER_REGIONS", "").strip()
+_SERVER_DEFAULT_REGIONS: list[str] | None = (
+    [r.strip() for r in _AUTH_USER_REGIONS_RAW.split(",") if r.strip()]
+    if _AUTH_USER_REGIONS_RAW else None
+)
+_TOKENS: dict[str, dict] = {}
 _TOKEN_TTL = 24 * 3600
 
 
-def _require_auth(authorization: str = Header(default="")) -> str:
-    """校验 Bearer token；未配置账号时鉴权不启用（放行）。"""
+def _require_auth(authorization: str = Header(default="")) -> dict:
+    """校验 Bearer token 并返回服务端身份上下文（含绑定区域权限）。"""
     if not (_AUTH_USER and _AUTH_PASS_HASH):
-        return ""
+        return {"token": "", "user": "dev", "auth_enabled": False, "regions": _SERVER_DEFAULT_REGIONS}
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "未登录或登录已过期")
     token = authorization[7:]
-    expire = _TOKENS.get(token)
-    if expire is None or expire < time.time():
+    entry = _TOKENS.get(token)
+    if entry is None or entry.get("expire", 0) < time.time():
         _TOKENS.pop(token, None)
         raise HTTPException(401, "未登录或登录已过期")
-    return token
+    return {"token": token, "user": entry.get("user", ""), "auth_enabled": True, "regions": entry.get("regions")}
+
+
+def _resolve_regions(auth_ctx: dict, req_regions: list[str] | None) -> list[str] | None:
+    """开启鉴权时强制使用服务端绑定区域权限（绝不信任前端传入）；开发模式允许按需模拟。"""
+    if auth_ctx.get("auth_enabled"):
+        return auth_ctx.get("regions")
+    return req_regions if req_regions is not None else auth_ctx.get("regions")
 
 
 class LoginRequest(BaseModel):
@@ -68,7 +80,11 @@ def login(req: LoginRequest) -> dict:
     if req.username != _AUTH_USER or pass_hash != _AUTH_PASS_HASH:
         raise HTTPException(401, "用户名或密码错误")
     token = secrets.token_hex(16)
-    _TOKENS[token] = time.time() + _TOKEN_TTL
+    _TOKENS[token] = {
+        "expire": time.time() + _TOKEN_TTL,
+        "user": req.username,
+        "regions": _SERVER_DEFAULT_REGIONS,
+    }
     return {"ok": True, "token": token, "expires_in": _TOKEN_TTL}
 
 
@@ -150,17 +166,81 @@ def load_session(sid: str) -> dict | None:
     return db_execute(op)
 
 
-def save_messages(sid: str, messages: list[dict]) -> None:
-    """全量重写会话消息（简单可靠，消息量级小）。"""
+def init_tables() -> None:
+    """自动初始化服务端核心表（新环境免手工建表）。"""
     def op(conn):
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM messages WHERE sid=%s", (sid,))
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS sessions ("
+                "sid VARCHAR(64) PRIMARY KEY, title VARCHAR(128) DEFAULT '', "
+                "created_at DOUBLE, updated_at DOUBLE, INDEX idx_updated (updated_at))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS messages ("
+                "id INT AUTO_INCREMENT PRIMARY KEY, sid VARCHAR(64) NOT NULL, "
+                "role VARCHAR(32) NOT NULL, content MEDIUMTEXT, created_at DOUBLE, "
+                "INDEX idx_sid (sid))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS evidence ("
+                "id INT AUTO_INCREMENT PRIMARY KEY, sid VARCHAR(64) NOT NULL, "
+                "url VARCHAR(768), title VARCHAR(256), excerpt TEXT, created_at DOUBLE, "
+                "INDEX idx_sid (sid))"
+            )
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS plans ("
+                "id INT AUTO_INCREMENT PRIMARY KEY, sid VARCHAR(64) NOT NULL, "
+                "plan_json MEDIUMTEXT, status VARCHAR(32) DEFAULT 'running', "
+                "progress INT DEFAULT 0, created_at DOUBLE, updated_at DOUBLE, "
+                "INDEX idx_sid_status (sid, status))"
+            )
+    try:
+        db_execute(op)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    init_tables()
+
+
+def append_messages(sid: str, messages: list[dict]) -> None:
+    """增量追加会话消息（不删除已有历史）。"""
+    if not messages:
+        return
+    def op(conn):
+        with conn.cursor() as cur:
+            now = time.time()
             for m in messages:
                 cur.execute(
                     "INSERT INTO messages (sid, role, content, created_at) VALUES (%s, %s, %s, %s)",
-                    (sid, m["role"], m.get("content") or "", time.time()),
+                    (sid, m["role"], m.get("content") or "", now),
                 )
-            cur.execute("UPDATE sessions SET updated_at=%s WHERE sid=%s", (time.time(), sid))
+            cur.execute("UPDATE sessions SET updated_at=%s WHERE sid=%s", (now, sid))
+    db_execute(op)
+
+
+def save_messages(sid: str, messages: list[dict]) -> None:
+    """事务化全量重写会话消息（用于压缩后同步，异常自动回滚防止丢历史）。"""
+    def op(conn):
+        conn.autocommit(False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM messages WHERE sid=%s", (sid,))
+                now = time.time()
+                for m in messages:
+                    cur.execute(
+                        "INSERT INTO messages (sid, role, content, created_at) VALUES (%s, %s, %s, %s)",
+                        (sid, m["role"], m.get("content") or "", now),
+                    )
+                cur.execute("UPDATE sessions SET updated_at=%s WHERE sid=%s", (now, sid))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.autocommit(True)
     db_execute(op)
 
 
@@ -293,8 +373,9 @@ def _maybe_compress(messages: list[dict]) -> list[dict]:
     if _messages_chars(messages) <= COMPRESS_THRESHOLD_CHARS:
         return messages
 
-    system = messages[0]
-    rest = messages[1:]
+    has_sys = bool(messages and messages[0].get("role") == "system")
+    system = messages[0] if has_sys else None
+    rest = messages[1:] if has_sys else list(messages)
 
     # 从尾部往前收集近期消息，不超过字符预算
     recent: list[dict] = []
@@ -338,17 +419,31 @@ def _maybe_compress(messages: list[dict]) -> list[dict]:
         summary = None
 
     if summary:
-        new_system = {
-            "role": "system",
-            "content": system["content"] + "\n\n【此前对话摘要】\n" + summary,
-        }
-        return [new_system] + recent
+        if system is not None:
+            new_system = {
+                "role": "system",
+                "content": (system.get("content") or "") + "\n\n【此前对话摘要】\n" + summary,
+            }
+            return [new_system] + recent
+        return [{"role": "assistant", "content": "【此前对话摘要】\n" + summary}] + recent
 
-    # LLM 失败降级：简单截断（保 system + 近期）
-    return [system] + recent
+    # LLM 失败降级：简单截断（保留近期，不篡改首条用户消息）
+    return ([system] + recent) if system is not None else recent
 
 
 # ---------------- 接口 ----------------
+
+@app.get("/api/exports/{filename}", dependencies=[Depends(_require_auth)])
+def download_export(filename: str) -> FileResponse:
+    """下载 exports/ 目录下的导出文件（防目录穿越 + 需鉴权）。"""
+    safe_name = os.path.basename(filename)
+    if not safe_name or safe_name != filename or ".." in filename:
+        raise HTTPException(400, "非法文件名")
+    path = os.path.join(BASE_DIR, "exports", safe_name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "导出文件不存在")
+    return FileResponse(path, filename=safe_name, media_type="text/csv; charset=utf-8")
+
 
 @app.get("/")
 def index() -> FileResponse:
@@ -421,23 +516,23 @@ def _load_free_query():
     return _free_query_fn
 
 
-@app.post("/api/sql", dependencies=[Depends(_require_auth)])
-async def run_sql(req: ChatRequest) -> dict:
+@app.post("/api/sql")
+async def run_sql(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> dict:
     """SQL 直执行：跳过 NL 解析，直接执行 SELECT（复用 free_query 五重守门）。
 
-    message 字段传 SQL 语句；session_id 可选（用于落库留痕）。
+    message 字段传 SQL 语句；session_id 可选（用于增量落库留痕，不覆盖已有历史）。
     """
     free_query = _load_free_query()
     sql = (req.message or "").strip()
     if not sql:
         raise HTTPException(400, "SQL 为空")
-    # 区域权限：受限用户禁用 SQL 直执行（防止绕过语义层下推）
-    if req.user_regions:
+    eff_regions = _resolve_regions(auth_ctx, req.user_regions)
+    if eff_regions:
         raise HTTPException(403, "权限不足：当前用户受区域权限限制，SQL 直执行已禁用")
     result = free_query(sql, "[]")
     if req.session_id:
         try:
-            save_messages(req.session_id, [
+            append_messages(req.session_id, [
                 {"role": "user", "content": "[SQL] " + sql},
                 {"role": "assistant", "content": json.dumps(
                     {k: result.get(k) for k in ("ok", "error", "sql", "row_count", "elapsed_ms")},
@@ -469,8 +564,8 @@ async def history(sid: str) -> dict:
     return {"thread_id": sid, "history": await list_state_history(sid)}
 
 
-@app.post("/api/chat", dependencies=[Depends(_require_auth)])
-async def chat(req: ChatRequest) -> StreamingResponse:
+@app.post("/api/chat")
+async def chat(req: ChatRequest, auth_ctx: dict = Depends(_require_auth)) -> StreamingResponse:
     sid = req.session_id
     data = load_session(sid) if sid else None
     if data is None:
@@ -478,11 +573,11 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         data = load_session(sid)
 
     mode = req.mode if req.mode in ("off", "standard", "deep") else "standard"
-    user_regions = req.user_regions  # 区域权限（服务端注入，None 不受限）
+    user_regions = _resolve_regions(auth_ctx, req.user_regions)  # 鉴权开启时强制由服务端注入
     data["messages"].append({"role": "user", "content": req.message})
     # 送入模型的消息剥离图表/报告标记，避免污染上下文
     messages = [
-        {"role": m["role"], "content": (m["content"] or "").split("<!--CHART:")[0].split("<!--REPORT:")[0].rstrip()}
+        {"role": m["role"], "content": (m["content"] or "").split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()}
         for m in data["messages"]
     ]
 
@@ -494,8 +589,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         plan_id, plan = load_running_plan(sid)
     if plan is None:
         try:
-            from agent_lg import generate_plan
-            plan = generate_plan(req.message)
+            from agent_lg import generate_plan_async
+            plan = await generate_plan_async(req.message)
         except Exception:  # noqa: BLE001
             plan = None
     # 新计划落库（复用的计划不重复落库）
@@ -518,8 +613,9 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             yield emit("plan", {"plan": plan, "plan_id": plan_id, "reused": plan_reused})
 
         queue: asyncio.Queue = asyncio.Queue()
-        # 图表持久化：捕获 chart 事件，随回复一起落库
+        # 图表与 KPI 持久化：捕获 chart/kpi 事件，随回复一起落库
         charts: list[dict] = []
+        kpis: list[dict] = []
         # 报告持久化：捕获 report 事件，随回复一起落库
         report: dict | None = None
 
@@ -552,6 +648,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                                                     thread_id=sid, confirm_handler=confirm_handler):
                 if ev == "chart":
                     charts.append(data)
+                elif ev == "kpi":
+                    kpis.append(data)
                 elif ev == "report":
                     report = data
                 if plan_id and ev == "tool_start":
@@ -589,14 +687,16 @@ async def chat(req: ChatRequest) -> StreamingResponse:
         sources = verify_reply_sources(sid, final_result["reply"])
 
         reply_content = final_result["reply"]
-        # 落库去重：只保留最后一个图表（重绘/美化迭代的中间图无保留价值）
-        for cp in charts[-1:]:
+        # 多图与 KPI 落库（最多保留 4 张图与 4 张 KPI 卡）
+        for kp in kpis[-4:]:
+            reply_content += "\n<!--KPI:" + json.dumps(kp, ensure_ascii=False) + "-->"
+        for cp in charts[-4:]:
             reply_content += "\n<!--CHART:" + json.dumps(cp, ensure_ascii=False) + "-->"
         if report:
             reply_content += "\n<!--REPORT:" + json.dumps(report, ensure_ascii=False) + "-->"
         data["messages"].append({"role": "assistant", "content": reply_content})
         # 上下文压缩：按字符量触发，LLM 摘要保留关键事实
-        data["messages"] = _maybe_compress(data["messages"])
+        data["messages"] = await asyncio.to_thread(_maybe_compress, data["messages"])
         save_messages(sid, data["messages"])
 
         if sources:

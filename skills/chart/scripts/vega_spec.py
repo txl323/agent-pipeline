@@ -7,11 +7,11 @@
 2. field 存在性：递归遍历 spec 中所有 encoding.field，必须存在于 result.columns
    （这是『编字段名』的主要失败模式，也是唯一保留的封闭约束——只约束数据，不约束图型）。
 
-校验通过后做行转对象注入（rows 是二维数组，Vega-Lite data.values 要求对象数组）：
-    values = [dict(zip(result["columns"], r)) for r in result["rows"]]
-    spec["data"] = {"values": values}
+校验通过后：
+- 行转对象注入 spec["data"] = {"values": values}
+- 注入自适应宽度（width="container"）、默认高度与统一现代配色主题
 
-失败返回 None，前端走原 renderChart 兜底。
+失败返回 None，前端走 ECharts renderChart 自动兜底。
 """
 from __future__ import annotations
 
@@ -24,6 +24,30 @@ logger = logging.getLogger("agent.chart")
 _KNOWN_MARKS = {
     "bar", "line", "point", "circle", "square", "tick", "area", "rect",
     "arc", "rule", "text", "trail", "geoshape",
+}
+
+# 默认现代主题配置（不覆盖模型显式声明的 config）
+_DEFAULT_CONFIG = {
+    "view": {"stroke": None},
+    "range": {
+        "category": [
+            "#4a6cf7", "#10b981", "#f59e0b", "#ef4444",
+            "#8b5cf6", "#06b6d4", "#ec4899", "#64748b",
+        ]
+    },
+    "axis": {
+        "gridColor": "#eef0f5",
+        "domainColor": "#d8dae2",
+        "tickColor": "#d8dae2",
+        "labelFontSize": 11,
+        "titleFontSize": 12,
+        "labelLimit": 140,
+    },
+    "legend": {
+        "orient": "top",
+        "labelFontSize": 11,
+        "titleFontSize": 12,
+    },
 }
 
 
@@ -73,38 +97,56 @@ def _validate_structure(spec: dict) -> str | None:
     return None
 
 
-def validate_inject(spec: dict, result: dict) -> dict | None:
-    """校验 Vega-Lite spec 并注入数据。
+def _apply_defaults(out: dict) -> None:
+    """注入自适应宽度、默认高度与统一配色主题（保留模型显式配置）。"""
+    is_compound = any(k in out for k in ("facet", "concat", "hconcat", "vconcat", "repeat"))
+    if not is_compound:
+        out.setdefault("width", "container")
+        out.setdefault("height", 260)
+        out.setdefault("autosize", {"type": "fit", "contains": "padding"})
 
-    Args:
-        spec: 模型产出的 Vega-Lite spec（不含 data）
-        result: 查询结果 {columns: [...], rows: [[...], ...]}
+    cfg = dict(out.get("config") or {})
+    for k, v in _DEFAULT_CONFIG.items():
+        if k not in cfg:
+            cfg[k] = v
+        elif isinstance(v, dict) and isinstance(cfg[k], dict):
+            merged = dict(v)
+            merged.update(cfg[k])
+            cfg[k] = merged
+    out["config"] = cfg
 
-    Returns:
-        校验通过：返回注入 data.values 后的完整 spec（行已转对象）
-        校验失败：返回 None（前端走原 renderChart 兜底）
-    """
+
+def validate_inject_detail(spec: dict, result: dict) -> tuple[dict | None, str]:
+    """校验 Vega-Lite spec 并注入数据，返回 (injected_spec_or_None, error_message)。"""
     if not result or not result.get("columns") or not result.get("rows"):
-        logger.warning("validate_inject: result 为空（columns=%s rows=%s），无法注入数据",
-                       bool(result and result.get("columns")), bool(result and result.get("rows")))
-        return None
+        msg = "查询结果为空（无 columns 或 rows），无法注入图表数据"
+        logger.warning("validate_inject: %s", msg)
+        return None, msg
     err = _validate_structure(spec)
     if err:
         logger.warning("validate_inject: 结构校验失败: %s", err)
-        return None
+        return None, err
     columns = set(result["columns"])
     fields: list = []
     _collect_fields(spec, fields)
     if not fields:
-        logger.warning("validate_inject: spec 中未找到任何 encoding.field")
-        return None
+        msg = "spec 中未找到任何 encoding.field，请指定要绑定的结果列名"
+        logger.warning("validate_inject: %s", msg)
+        return None, msg
     missing = [f for f in fields if f not in columns]
     if missing:
-        logger.warning("validate_inject: field 不存在于结果列 %s: %s", sorted(columns), missing)
-        return None
-    # 行转对象注入（rows 是二维数组，Vega-Lite 要求对象数组）
+        msg = f"field 不存在于结果列 {sorted(columns)}: {missing}"
+        logger.warning("validate_inject: %s", msg)
+        return None, msg
     values = [dict(zip(result["columns"], r)) for r in result["rows"]]
     out = dict(spec)
     out["data"] = {"values": values}
+    _apply_defaults(out)
     logger.info("validate_inject: 校验通过，注入 %d 行数据，fields=%s", len(values), fields)
-    return out
+    return out, ""
+
+
+def validate_inject(spec: dict, result: dict) -> dict | None:
+    """校验 Vega-Lite spec 并注入数据（兼容返回 dict | None）。"""
+    injected, _ = validate_inject_detail(spec, result)
+    return injected

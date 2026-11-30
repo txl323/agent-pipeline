@@ -122,21 +122,34 @@
   .trace a { color: var(--primary); text-decoration: none; font-size: 12px; display: block;
     margin: 2px 0 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .trace a:hover { text-decoration: underline; }
-  .chartbox { background: #fff; border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px; margin-top: 8px; box-shadow: var(--shadow); }
+  .chartbox { background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px; margin-top: 8px; box-shadow: var(--shadow); color: var(--text); }
   .chartbox .chead { display: flex; align-items: center; justify-content: space-between;
-    margin-bottom: 6px; }
-  .chartbox .ctitle { color: #888; font-size: 12px; }
-  .chartbox .cbtns { display: flex; gap: 4px; }
+    flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .chartbox .ctitle { color: var(--text-dim); font-size: 12px; }
+  .chartbox .cbtns { display: flex; flex-wrap: wrap; gap: 4px; }
   .chartbox .cbtn { border: 1px solid var(--border-2); background: var(--panel); color: var(--text-sub);
-    border-radius: 5px; font-size: 11px; padding: 1px 8px; cursor: pointer; }
-  .chartbox .cbtn:hover, .chartbox .cbtn.on { color: var(--primary); border-color: var(--primary); }
-  .chartbox .chart { width: 100%; height: 260px; }
-  .chartbox table { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 8px; }
-  .chartbox th { background: #f7f8fc; color: #666; text-align: left; padding: 5px 8px;
-    border-bottom: 1px solid #ececf1; white-space: nowrap; }
-  .chartbox td { padding: 5px 8px; border-bottom: 1px solid #f2f3f7; white-space: nowrap; }
-  .chartbox .clineage { color: #aaa; font-size: 11px; margin-top: 6px; word-break: break-all; }
+    border-radius: 6px; font-size: 11px; padding: 2px 8px; cursor: pointer; transition: all .15s; }
+  .chartbox .cbtn:hover, .chartbox .cbtn.on { color: var(--primary); border-color: var(--primary); background: rgba(74,108,247,.06); }
+  .chartbox .chart { width: 100%; height: 270px; min-height: 240px; }
+  .chartbox .tbl-wrap { overflow-x: auto; margin-top: 10px; border-top: 1px solid var(--border); padding-top: 6px; }
+  .chartbox table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  .chartbox th { background: var(--th-bg); color: var(--text-sub); text-align: left; padding: 6px 10px;
+    border-bottom: 1px solid var(--border); white-space: nowrap; cursor: pointer; user-select: none; }
+  .chartbox th:hover { color: var(--primary); }
+  .chartbox th.num, .chartbox td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .chartbox td { padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; color: var(--text); }
+  .chartbox tr:hover td { background: var(--hover-bg); }
+  .chartbox .tbl-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; gap: 8px; flex-wrap: wrap; }
+  .chartbox .clineage { color: var(--text-dim); font-size: 11px; word-break: break-all; flex: 1; }
+  .kpi-grid { display: flex; flex-wrap: wrap; gap: 16px; margin: 6px 0 4px; }
+  .kpi-item { flex: 1; min-width: 160px; padding: 10px 14px; border-radius: 10px; background: var(--hover-bg); border: 1px solid var(--border); }
+  .kpi-label { font-size: 12px; color: var(--text-sub); margin-bottom: 4px; }
+  .kpi-value { font-size: 26px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .kpi-sub { font-size: 12px; color: var(--text-dim); margin-top: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .kpi-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .kpi-badge.up { background: rgba(16,185,129,.14); color: #059669; }
+  .kpi-badge.down { background: rgba(239,68,68,.14); color: #dc2626; }
   .msg-ai h1, .msg-ai h2, .msg-ai h3 { margin: 10px 0 6px; font-size: 15px; color: var(--text); }
   .msg-ai table { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0; }
   .msg-ai th { background: var(--th-bg); color: var(--text-sub); text-align: left; padding: 5px 8px; border: 1px solid var(--border); }
@@ -197,7 +210,7 @@
   <div class="brand">Agent Pipeline</div>
   <button id="newchat">＋ 新建对话</button>
   <div id="convlist"></div>
-  <div class="foot">会话保存在本地浏览器</div>
+  <div class="foot">会话持久化于服务端 MySQL</div>
 </div>
 <div id="main">
   <header>
@@ -290,7 +303,7 @@ function loadConvs() {
   try { return JSON.parse(localStorage.getItem('agent_convs') || '[]'); }
   catch(e) { return []; }
 }
-function saveConvs() { localStorage.setItem('agent_convs', JSON.stringify(convs)); }
+function saveConvs() { /* 会话已由服务端 MySQL 持久化，不再写入 localStorage 避免 5MB 配额溢出 */ }
 let convs = loadConvs();
 let activeId = localStorage.getItem('agent_active') || '';
 
@@ -392,36 +405,215 @@ function buildReportBox(rp) {
   }
   return box;
 }
+const CHART_PALETTE = ['#4a6cf7', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#64748b'];
+
+function fmtNum(v) {
+  if (typeof v !== 'number' || isNaN(v)) return String(v ?? '');
+  return Number.isInteger(v) ? v.toLocaleString('zh-CN') : v.toLocaleString('zh-CN', {maximumFractionDigits: 2});
+}
+
+function fmtCompactAxis(v) {
+  if (typeof v !== 'number' || isNaN(v)) return v;
+  const abs = Math.abs(v);
+  if (abs >= 1e8) return (v / 1e8).toFixed(1).replace(/\.0$/, '') + '亿';
+  if (abs >= 1e4) return (v / 1e4).toFixed(1).replace(/\.0$/, '') + '万';
+  return v.toLocaleString('zh-CN');
+}
+
+function downloadCsv(payload) {
+  const cols = payload.columns || [];
+  const rows = payload.rows || [];
+  const esc = (x) => {
+    const s = x === null || x === undefined ? '' : String(x);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const csv = '\uFEFF' + [cols.map(esc).join(','), ...rows.map(r => r.map(esc).join(','))].join('\r\n');
+  const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'query_result_' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function renderKpiCard(box, payload) {
+  box.classList.add('kpibox');
+  const cols = payload.columns || [];
+  const row = (payload.rows && payload.rows[0]) || [];
+  const grid = document.createElement('div');
+  grid.className = 'kpi-grid';
+  const cmp = payload.compare && !payload.compare.error ? payload.compare : null;
+
+  cols.forEach((c, idx) => {
+    const val = row[idx];
+    const item = document.createElement('div');
+    item.className = 'kpi-item';
+    const lbl = document.createElement('div');
+    lbl.className = 'kpi-label';
+    lbl.textContent = c === 'value' ? '指标数值' : c;
+    const vEl = document.createElement('div');
+    vEl.className = 'kpi-value';
+    vEl.textContent = typeof val === 'number' ? fmtNum(val) : String(val ?? '—');
+    item.appendChild(lbl);
+    item.appendChild(vEl);
+
+    if (idx === 0 && cmp && cmp.rows && cmp.rows.length) {
+      const cr = cmp.rows[0];
+      const prev = cr[cr.length - 2];
+      const g = cr[cr.length - 1];
+      const sub = document.createElement('div');
+      sub.className = 'kpi-sub';
+      if (g !== null && g !== undefined) {
+        const badge = document.createElement('span');
+        badge.className = 'kpi-badge ' + (g >= 0 ? 'up' : 'down');
+        badge.textContent = (g >= 0 ? '▲ +' : '▼ ') + g + '%';
+        sub.appendChild(badge);
+      }
+      const ptxt = document.createElement('span');
+      ptxt.textContent = (cmp.type === 'mom' ? '上期同期: ' : '去年同期: ') + (typeof prev === 'number' ? fmtNum(prev) : '—');
+      sub.appendChild(ptxt);
+      item.appendChild(sub);
+    }
+    grid.appendChild(item);
+  });
+  box.appendChild(grid);
+}
+
+function renderDataTable(box, payload) {
+  const cols = payload.columns || [];
+  const origRows = payload.rows || [];
+  if (!cols.length || !origRows.length) return;
+
+  const isNumCol = cols.map((_, ci) => {
+    const sample = origRows.slice(0, 10).map(r => r[ci]).filter(v => v !== null && v !== '');
+    return sample.length > 0 && sample.every(v => typeof v === 'number' || (!isNaN(Number(v)) && v !== ''));
+  });
+
+  let sortCol = -1, sortAsc = false, expanded = false;
+  const wrap = document.createElement('div');
+  wrap.className = 'tbl-wrap';
+  const tbl = document.createElement('table');
+  wrap.appendChild(tbl);
+  box.appendChild(wrap);
+
+  const bar = document.createElement('div');
+  bar.className = 'tbl-bar';
+  const lin = document.createElement('div');
+  lin.className = 'clineage';
+  if (payload.sql) lin.textContent = 'SQL: ' + payload.sql;
+  bar.appendChild(lin);
+
+  const btnGroup = document.createElement('div');
+  btnGroup.className = 'cbtns';
+
+  let toggleBtn = null;
+  if (origRows.length > 20) {
+    toggleBtn = document.createElement('button');
+    toggleBtn.className = 'cbtn';
+    toggleBtn.onclick = () => { expanded = !expanded; drawTable(); };
+    btnGroup.appendChild(toggleBtn);
+  }
+  if (payload.sql) {
+    const cpSql = document.createElement('button');
+    cpSql.className = 'cbtn';
+    cpSql.textContent = '复制SQL';
+    cpSql.onclick = () => {
+      const done = () => { cpSql.textContent = '已复制'; setTimeout(() => cpSql.textContent = '复制SQL', 1500); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(payload.sql).then(done).catch(() => fallbackCopy(payload.sql, done));
+      } else fallbackCopy(payload.sql, done);
+    };
+    btnGroup.appendChild(cpSql);
+  }
+  if (origRows.length <= 1) {
+    const csvBtn = document.createElement('button');
+    csvBtn.className = 'cbtn';
+    csvBtn.textContent = '导出CSV';
+    csvBtn.onclick = () => downloadCsv(payload);
+    btnGroup.appendChild(csvBtn);
+  }
+  bar.appendChild(btnGroup);
+  box.appendChild(bar);
+
+  function drawTable() {
+    tbl.innerHTML = '';
+    const thead = document.createElement('tr');
+    cols.forEach((c, ci) => {
+      const th = document.createElement('th');
+      if (isNumCol[ci]) th.className = 'num';
+      const arrow = sortCol === ci ? (sortAsc ? ' ▲' : ' ▼') : '';
+      th.textContent = c + arrow;
+      th.title = '点击排序';
+      th.onclick = () => {
+        if (sortCol === ci) sortAsc = !sortAsc;
+        else { sortCol = ci; sortAsc = !isNumCol[ci]; }
+        drawTable();
+      };
+      thead.appendChild(th);
+    });
+    tbl.appendChild(thead);
+
+    let viewRows = origRows.slice();
+    if (sortCol >= 0) {
+      viewRows.sort((a, b) => {
+        const av = a[sortCol], bv = b[sortCol];
+        if (isNumCol[sortCol]) {
+          return sortAsc ? Number(av) - Number(bv) : Number(bv) - Number(av);
+        }
+        return sortAsc ? String(av ?? '').localeCompare(String(bv ?? ''), 'zh-CN')
+                       : String(bv ?? '').localeCompare(String(av ?? ''), 'zh-CN');
+      });
+    }
+    const limit = expanded ? viewRows.length : 20;
+    for (const r of viewRows.slice(0, limit)) {
+      const tr = document.createElement('tr');
+      r.forEach((v, ci) => {
+        const td = document.createElement('td');
+        if (isNumCol[ci]) {
+          td.className = 'num';
+          const num = typeof v === 'number' ? v : Number(v);
+          td.textContent = (v !== null && v !== '' && !isNaN(num)) ? fmtNum(num) : String(v ?? '');
+        } else {
+          td.textContent = String(v ?? '');
+        }
+        tr.appendChild(td);
+      });
+      tbl.appendChild(tr);
+    }
+    if (toggleBtn) {
+      toggleBtn.textContent = expanded ? '收起' : '展开全部 (' + origRows.length + ' 行)';
+    }
+  }
+  drawTable();
+}
+
 function appendChartBox(turn, payload) {
   const box = document.createElement('div');
   box.className = 'chartbox';
+  if (payload.artifact_ref) box.dataset.ref = String(payload.artifact_ref);
   const chead = document.createElement('div');
   chead.className = 'chead';
   const st = document.createElement('div');
   st.className = 'ctitle';
-  st.textContent = '数据报表（' + payload.row_count + ' 行 · 语义层 v' + payload.sem_ver + '）';
+  const isSingle = payload._isKpi || (payload.rows && payload.rows.length === 1);
+  st.textContent = (isSingle ? '核心指标' : '数据报表') + '（' + (payload.row_count ?? (payload.rows || []).length) + ' 行 · 语义层 v' + (payload.sem_ver || '1.0') + '）';
   chead.appendChild(st);
   box.appendChild(chead);
+  turn.appendChild(box);
+
+  if (isSingle) {
+    renderKpiCard(box, payload);
+    renderDataTable(box, payload);
+    return box;
+  }
+
   const chartEl = document.createElement('div');
   chartEl.className = 'chart';
   box.appendChild(chartEl);
-  turn.appendChild(box);
-  try { renderChart(chartEl, payload); } catch (e) { chartEl.textContent = '图表渲染失败'; }
+  try { renderChart(chartEl, payload, box); } catch (e) { chartEl.textContent = '图表渲染失败'; }
   addChartActions(box, chartEl, payload);
-  const tbl = document.createElement('table');
-  const thead = document.createElement('tr');
-  for (const c of payload.columns) {
-    const th = document.createElement('th'); th.textContent = c; thead.appendChild(th);
-  }
-  tbl.appendChild(thead);
-  for (const r of payload.rows.slice(0, 20)) {
-    const tr = document.createElement('tr');
-    for (const v of r) {
-      const td = document.createElement('td'); td.textContent = String(v); tr.appendChild(td);
-    }
-    tbl.appendChild(tr);
-  }
-  box.appendChild(tbl);
+  renderDataTable(box, payload);
+  return box;
 }
 function appendMsgEl(m) {
   const c = activeConv();
@@ -452,6 +644,7 @@ function appendMsgEl(m) {
     el.className = 'msg-ai';
     renderMarkdown(el, m.text);
     turn.appendChild(buildAIBlock(el, m));
+    for (const kp of (m.kpis || [])) appendChartBox(turn, Object.assign({}, kp, {_isKpi: true}));
     for (const cp of (m.charts || [])) appendChartBox(turn, cp);
     if (m.report) turn.appendChild(buildReportBox(m.report));
   }
@@ -516,6 +709,7 @@ function regenerate(m) {
 // ---------- 发送与流式 ----------
 let curThinking = null, curTool = null, curAI = null;
 let curPlanEl = null;  // 当前计划卡片（跨轮复用计划时避免堆叠、进度落错卡片）
+let curAbort = null;   // 流式请求中止控制器（支持「停止生成」）
 
 function ensurePanel(kind) {
   const c = activeConv();
@@ -536,10 +730,25 @@ function ensurePanel(kind) {
   return { m, body };
 }
 
+function sanitizeHtml(raw) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = raw;
+  tpl.content.querySelectorAll('script,iframe,object,embed,style,link,meta').forEach(n => n.remove());
+  tpl.content.querySelectorAll('*').forEach(el => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = (attr.value || '').trim().toLowerCase();
+      if (name.startsWith('on') || ((name === 'href' || name === 'src') && val.startsWith('javascript:'))) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return tpl.innerHTML;
+}
 function renderMarkdown(el, text) {
   if (typeof marked === 'undefined') { el.textContent = text; return; }
   try {
-    el.innerHTML = marked.parse(text);
+    el.innerHTML = sanitizeHtml(marked.parse(text));
   } catch (e) {
     el.textContent = text;
   }
@@ -556,11 +765,19 @@ function ensureAI() {
 }
 
 async function send() {
+  if (busy && curAbort) {
+    curAbort.abort();
+    return;
+  }
   const text = input.value.trim();
   if (!text || busy) return;
   let c = activeConv();
   if (!c) { newConv(); c = activeConv(); }
-  busy = true; sendBtn.disabled = true; input.value = '';
+  busy = true;
+  curAbort = new AbortController();
+  sendBtn.textContent = '停止';
+  sendBtn.style.background = '#e53935';
+  input.value = '';
   statusEl.textContent = '处理中…';
 
   // 标题：首条用户消息
@@ -579,6 +796,7 @@ async function send() {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({session_id: c.sid, message: text, mode, auto_approve_readonly: roAuto}),
+      signal: curAbort.signal,
     });
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -709,6 +927,8 @@ async function send() {
           };
           ok.addEventListener('click', () => done(true));
           no.addEventListener('click', () => done(false));
+        } else if (eventName === 'reply_clear') {
+          if (curAI) { curAI.m.text = ''; renderMarkdown(curAI.el, ''); }
         } else if (eventName === 'reply') {
           if (!curAI) curAI = ensureAI();
           curAI.m.text += payload.text;
@@ -769,39 +989,19 @@ async function send() {
           }
           turn.appendChild(box);
           chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'kpi') {
+          const turn = lastTurn();
+          appendChartBox(turn, Object.assign({}, payload, {_isKpi: true}));
+          chat.scrollTop = chat.scrollHeight;
         } else if (eventName === 'chart') {
           const turn = lastTurn();
-          // 同一轮内新图表替换旧图表，避免重绘/美化时堆叠多图
-          turn.querySelectorAll(':scope > .chartbox').forEach(b => b.remove());
-          const box = document.createElement('div');
-          box.className = 'chartbox';
-          const st = document.createElement('div');
-          st.className = 'ctitle';
-          st.textContent = '数据报表（' + payload.row_count + ' 行 · 语义层 v' + payload.sem_ver + '）';
-          box.appendChild(st);
-          const chartEl = document.createElement('div');
-          chartEl.className = 'chart';
-          box.appendChild(chartEl);
-          turn.appendChild(box);
-          try { renderChart(chartEl, payload); } catch (e) { chartEl.textContent = '图表渲染失败'; }
-          const tbl = document.createElement('table');
-          const thead = document.createElement('tr');
-          for (const c of payload.columns) {
-            const th = document.createElement('th'); th.textContent = c; thead.appendChild(th);
+          // 按 artifact_ref 去重：同一数据重绘覆盖旧图，不同查询保留多张图
+          if (payload.artifact_ref) {
+            turn.querySelectorAll(':scope > .chartbox:not(.reportbox):not(.kpibox)').forEach(b => {
+              if (b.dataset.ref === String(payload.artifact_ref)) b.remove();
+            });
           }
-          tbl.appendChild(thead);
-          for (const r of payload.rows.slice(0, 20)) {
-            const tr = document.createElement('tr');
-            for (const v of r) {
-              const td = document.createElement('td'); td.textContent = String(v); tr.appendChild(td);
-            }
-            tbl.appendChild(tr);
-          }
-          box.appendChild(tbl);
-          const lin = document.createElement('div');
-          lin.className = 'clineage';
-          lin.textContent = 'SQL: ' + payload.sql;
-          box.appendChild(lin);
+          appendChartBox(turn, payload);
           chat.scrollTop = chat.scrollHeight;
         } else if (eventName === 'report') {
           const turn = lastTurn();
@@ -814,35 +1014,47 @@ async function send() {
       saveConvs();
     }
   } catch (e) {
-    if (!curAI) curAI = ensureAI();
-    curAI.m.text = '连接失败: ' + e.message;
-    renderMarkdown(curAI.el, curAI.m.text);
+    if (e && e.name === 'AbortError') {
+      statusEl.textContent = '已停止生成';
+    } else {
+      if (!curAI) curAI = ensureAI();
+      curAI.m.text = '连接失败: ' + e.message;
+      renderMarkdown(curAI.el, curAI.m.text);
+    }
   }
   saveConvs();
-  busy = false; sendBtn.disabled = false; input.focus();
+  curAbort = null;
+  busy = false;
+  sendBtn.textContent = '发送';
+  sendBtn.style.background = '';
+  sendBtn.disabled = false;
+  input.focus();
 }
 
-// ---------- 图表渲染：Vega-Lite 优先，ECharts 兜底 ----------
-function renderChart(el, payload) {
-  // Vega-Lite 路径：后端 validate_inject 已注入数据（spec.data.values 为行转对象后的结构）
-  if (payload.vega_spec && typeof payload.vega_spec === 'object') {
-    if (typeof vegaEmbed === 'undefined') { el.textContent = 'Vega-Embed 未加载'; return; }
-    vegaEmbed(el, payload.vega_spec, {actions: false}).catch(function () {
-      el.textContent = '图表渲染失败（Vega-Lite spec 校验未通过）';
-    });
-    return;
-  }
+// ---------- 图表渲染：Vega-Lite 优先，失败自动降级 ECharts ----------
+function renderECharts(el, payload) {
   if (typeof echarts === 'undefined') { el.textContent = 'ECharts 未加载'; return; }
+  el._vegaView = null;
+  const prev = echarts.getInstanceByDom(el);
+  if (prev) prev.dispose();
+  const isDark = document.body.classList.contains('dark');
+  const txtColor = isDark ? '#b9bac6' : '#666';
+  const gridColor = isDark ? '#2a2b35' : '#eef0f5';
   const chart = echarts.init(el);
-  // ChartSpec 路径：后端已生成完整 option 时直接渲染（轻量 spec 模式）
+  if (typeof ResizeObserver !== 'undefined' && !el._ro) {
+    el._ro = new ResizeObserver(() => {
+      const inst = echarts.getInstanceByDom(el);
+      if (inst) inst.resize();
+    });
+    el._ro.observe(el);
+  }
   if (payload.option && typeof payload.option === 'object' && payload.option.series) {
     chart.setOption(payload.option);
     return chart;
   }
-  const cols = payload.columns;
-  const rows = payload.rows;
-  if (!rows.length) { chart.setOption({title: {text: '无数据', left: 'center', top: 'middle'}}); return; }
-  // 自动识别维度列与数值列（兼容中文列名宽表）
+  const cols = payload.columns || [];
+  const rows = payload.rows || [];
+  if (!rows.length) { chart.setOption({title: {text: '无数据', left: 'center', top: 'middle', textStyle: {color: txtColor}}}); return chart; }
   const isNum = v => v !== null && v !== '' && !isNaN(Number(v));
   const numIdx = [];
   const dimIdx = [];
@@ -850,96 +1062,141 @@ function renderChart(el, payload) {
     const sample = rows.slice(0, 5).map(r => r[i]).filter(v => v !== null && v !== '');
     if (sample.length && sample.every(isNum)) numIdx.push(i); else dimIdx.push(i);
   });
-  if (!numIdx.length) { chart.setOption({title: {text: '无数值列', left: 'center', top: 'middle'}}); return; }
+  if (!numIdx.length) { chart.setOption({title: {text: '无数值列', left: 'center', top: 'middle', textStyle: {color: txtColor}}}); return chart; }
   const labels = rows.map(r => dimIdx.map(i => r[i]).join(' '));
-  const isTime = dimIdx.some(i => /date|日期|时间|周/.test(cols[i]));
-  const mkSeries = (type) => numIdx.map(i => ({
-    name: cols[i], type,
+  const isTime = dimIdx.some(i => /date|month|日期|时间|月份|周/.test(cols[i]));
+  const mkSeries = (type) => numIdx.map((i, si) => ({
+    name: cols[i] === 'value' ? '数值' : cols[i], type,
     data: rows.map(r => Number(r[i])),
-    smooth: type === 'line', areaStyle: type === 'line' ? {opacity: 0.15} : undefined,
+    smooth: type === 'line',
+    itemStyle: {borderRadius: type === 'bar' ? [4, 4, 0, 0] : 0},
+    areaStyle: type === 'line' ? {opacity: 0.14} : undefined,
   }));
   const ctype = payload.chart_type || 'auto';
+  const legend = numIdx.length > 1 ? {data: numIdx.map(i => cols[i] === 'value' ? '数值' : cols[i]), textStyle: {color: txtColor}} : undefined;
+  const pieSeries = {
+    type: 'pie', radius: ['36%', '66%'],
+    label: {color: txtColor, formatter: '{b}: {d}%'},
+    data: rows.map((r, i) => ({name: labels[i], value: Number(r[numIdx[0]])})),
+  };
+  const yAxisCfg = {
+    type: 'value',
+    axisLabel: {color: txtColor, formatter: fmtCompactAxis},
+    splitLine: {lineStyle: {color: gridColor}},
+  };
+  const xAxisCfg = (rotate) => ({
+    type: 'category', data: labels,
+    axisLabel: {color: txtColor, rotate: rotate ? 28 : 0},
+    axisLine: {lineStyle: {color: gridColor}},
+  });
   let option;
-  const legend = numIdx.length > 1 ? {data: numIdx.map(i => cols[i])} : undefined;
-  const pieSeries = {type: 'pie', radius: ['35%', '65%'],
-    data: rows.map((r, i) => ({name: labels[i], value: Number(r[numIdx[0]])}))};
   if (ctype === 'pie') {
+    option = {color: CHART_PALETTE, tooltip: {trigger: 'item'}, series: [pieSeries]};
+  } else if (ctype === 'line' || (ctype === 'auto' && isTime)) {
     option = {
-      tooltip: {trigger: 'item'},
-      series: [pieSeries],
-    };
-  } else if (ctype === 'line') {
-    option = {
-      tooltip: {trigger: 'axis'},
-      legend,
-      xAxis: {type: 'category', data: labels},
-      yAxis: {type: 'value'},
+      color: CHART_PALETTE, tooltip: {trigger: 'axis'}, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 8)), yAxis: yAxisCfg,
       series: mkSeries('line'),
-      grid: {left: 50, right: 20, top: legend ? 40 : 20, bottom: 30},
+      grid: {left: 56, right: 20, top: legend ? 40 : 20, bottom: 36, containLabel: true},
     };
-  } else if (ctype === 'bar') {
-    option = {
-      tooltip: {trigger: 'axis'},
-      legend,
-      xAxis: {type: 'category', data: labels, axisLabel: {rotate: labels.some(l => l.length > 6) ? 30 : 0}},
-      yAxis: {type: 'value'},
-      series: mkSeries('bar'),
-      grid: {left: 50, right: 20, top: legend ? 40 : 20, bottom: 40},
-    };
-  } else if (isTime) {
-    option = {
-      tooltip: {trigger: 'axis'},
-      legend,
-      xAxis: {type: 'category', data: labels},
-      yAxis: {type: 'value'},
-      series: mkSeries('line'),
-      grid: {left: 50, right: 20, top: legend ? 40 : 20, bottom: 30},
-    };
-  } else if (dimIdx.length === 1 && rows.length <= 8 && numIdx.length === 1) {
-    option = {
-      tooltip: {trigger: 'item'},
-      series: [pieSeries],
-    };
+  } else if (ctype === 'auto' && dimIdx.length === 1 && rows.length <= 8 && numIdx.length === 1) {
+    option = {color: CHART_PALETTE, tooltip: {trigger: 'item'}, series: [pieSeries]};
   } else {
     option = {
-      tooltip: {trigger: 'axis'},
-      legend,
-      xAxis: {type: 'category', data: labels, axisLabel: {rotate: labels.some(l => l.length > 6) ? 30 : 0}},
-      yAxis: {type: 'value'},
+      color: CHART_PALETTE, tooltip: {trigger: 'axis'}, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisCfg,
       series: mkSeries('bar'),
-      grid: {left: 50, right: 20, top: legend ? 40 : 20, bottom: 40},
+      grid: {left: 56, right: 20, top: legend ? 40 : 20, bottom: 44, containLabel: true},
     };
   }
   chart.setOption(option);
   return chart;
 }
 
-// ---------- 图表操作（下载/图型切换） ----------
+function renderChart(el, payload, box) {
+  if (payload.vega_spec && typeof payload.vega_spec === 'object' && !payload._forceEcharts && !payload._vegaFailed) {
+    if (typeof vegaEmbed !== 'undefined') {
+      const spec = JSON.parse(JSON.stringify(payload.vega_spec));
+      if (!spec.width && !spec.facet && !spec.concat && !spec.hconcat && !spec.vconcat) {
+        spec.width = 'container';
+      }
+      if (document.body.classList.contains('dark')) {
+        spec.background = 'transparent';
+        spec.config = Object.assign({}, spec.config || {}, {
+          axis: Object.assign({}, (spec.config || {}).axis || {}, {labelColor: '#b9bac6', titleColor: '#b9bac6', gridColor: '#2a2b35'}),
+          legend: Object.assign({}, (spec.config || {}).legend || {}, {labelColor: '#b9bac6', titleColor: '#b9bac6'}),
+        });
+      }
+      vegaEmbed(el, spec, {actions: false, renderer: 'svg'}).then(function (res) {
+        el._vegaView = res.view;
+      }).catch(function () {
+        payload._vegaFailed = true;
+        el.innerHTML = '';
+        renderECharts(el, payload);
+        if (box) addChartActions(box, el, payload);
+      });
+      return;
+    }
+  }
+  return renderECharts(el, payload);
+}
+
+// ---------- 图表操作（下载PNG/导出CSV/图型切换） ----------
 function addChartActions(box, chartEl, payload) {
   const head = box.querySelector('.chead') || box;
   let btns = head.querySelector('.cbtns');
   if (btns) btns.remove();
   btns = document.createElement('div');
   btns.className = 'cbtns';
+
   const dl = document.createElement('button');
   dl.className = 'cbtn'; dl.textContent = '下载PNG';
-  dl.onclick = function () {
-    const inst = echarts.getInstanceByDom(chartEl);
-    if (!inst) return;
+  dl.onclick = async function () {
     const a = document.createElement('a');
-    a.href = inst.getDataURL({type: 'png', pixelRatio: 2, backgroundColor: '#fff'});
+    if (chartEl._vegaView) {
+      a.href = await chartEl._vegaView.toImageURL('png', 2);
+    } else {
+      const inst = echarts.getInstanceByDom(chartEl);
+      if (!inst) return;
+      a.href = inst.getDataURL({type: 'png', pixelRatio: 2, backgroundColor: document.body.classList.contains('dark') ? '#1d1e24' : '#fff'});
+    }
     a.download = 'chart.png'; a.click();
   };
   btns.appendChild(dl);
+
+  const csvBtn = document.createElement('button');
+  csvBtn.className = 'cbtn'; csvBtn.textContent = '导出CSV';
+  csvBtn.onclick = () => downloadCsv(payload);
+  btns.appendChild(csvBtn);
+
+  if (payload.vega_spec && !payload._vegaFailed) {
+    const orig = document.createElement('button');
+    orig.className = 'cbtn' + (!payload._forceEcharts ? ' on' : '');
+    orig.textContent = '智能图';
+    orig.onclick = function () {
+      const inst = echarts.getInstanceByDom(chartEl);
+      if (inst) inst.dispose();
+      payload._forceEcharts = false;
+      chartEl.innerHTML = '';
+      renderChart(chartEl, payload, box);
+      addChartActions(box, chartEl, payload);
+    };
+    btns.appendChild(orig);
+  }
+
   for (const t of ['bar', 'pie', 'line']) {
     const b = document.createElement('button');
-    b.className = 'cbtn' + ((payload.chart_type || 'auto') === t ? ' on' : '');
+    const active = (payload._forceEcharts || !payload.vega_spec || payload._vegaFailed) && (payload.chart_type || 'auto') === t;
+    b.className = 'cbtn' + (active ? ' on' : '');
     b.textContent = t === 'bar' ? '柱状' : t === 'pie' ? '饼图' : '折线';
     b.onclick = function () {
       const inst = echarts.getInstanceByDom(chartEl);
       if (inst) inst.dispose();
+      chartEl._vegaView = null;
+      chartEl.innerHTML = '';
+      payload._forceEcharts = true;
       payload.chart_type = t;
-      renderChart(chartEl, payload);
+      renderChart(chartEl, payload, box);
       addChartActions(box, chartEl, payload);
     };
     btns.appendChild(b);
@@ -1008,7 +1265,13 @@ async function loadConvMessages(conv) {
     conv.messages = data.messages.map(m => {
       if (m.role === 'user') return { kind: 'user', text: m.content };
       const content = m.content || '';
-      const text = content.split('<!--CHART:')[0].split('<!--REPORT:')[0].trim();
+      const text = content.split('<!--CHART:')[0].split('<!--KPI:')[0].split('<!--REPORT:')[0].trim();
+      const kpis = [];
+      const kre = /<!--KPI:(.*?)-->/gs;
+      let km;
+      while ((km = kre.exec(content))) {
+        try { kpis.push(JSON.parse(km[1])); } catch (e) {}
+      }
       const charts = [];
       const re = /<!--CHART:(.*?)-->/gs;
       let mm;
@@ -1018,7 +1281,7 @@ async function loadConvMessages(conv) {
       let report = null;
       const rm = /<!--REPORT:(.*?)-->/s.exec(content);
       if (rm) { try { report = JSON.parse(rm[1]); } catch (e) {} }
-      return { kind: 'ai', text, charts, report };
+      return { kind: 'ai', text, kpis, charts, report };
     });
     conv.loaded = true;
   } catch (e) {

@@ -164,6 +164,24 @@ def load_skill_resource(name: str, rel_path: str) -> str:
     return skills[name].resource(rel_path)
 
 
+
+def list_skill_resources(name: str) -> list[str]:
+    """列出技能 references/ 目录下的相对资源路径清单。"""
+    skills = load_skills()
+    sk = skills.get(name)
+    if not sk:
+        return []
+    ref_dir = os.path.join(sk.path, "references")
+    if not os.path.isdir(ref_dir):
+        return []
+    out: list[str] = []
+    for root, _, files in os.walk(ref_dir):
+        for fn in sorted(files):
+            rel = os.path.relpath(os.path.join(root, fn), sk.path).replace(os.sep, "/")
+            out.append(rel)
+    return out
+
+
 def get_skill(name: str) -> Skill | None:
     """获取技能对象（含脚本函数表）。"""
     skills = load_skills()
@@ -220,6 +238,39 @@ def recall_skills(limit: int = 8) -> list[dict]:
         return []
 
 
-def memory_context() -> str:
-    """系统提示注入已暂时关闭：跨会话失败记录会污染当前请求，只保留写入。"""
-    return ""
+def format_memory_rows(rows: list[dict], max_chars: int = 800) -> str:
+    """将高频成功记录格式化为系统提示参考片段（过滤失败记录，控制 token 上限）。"""
+    if not rows:
+        return ""
+    lines = ["（仅列举高频成功的工具调用摘要，供口径与参数参考；严禁直接复用历史数字：）"]
+    total = len(lines[0])
+    for r in rows:
+        skill = r.get("skill", "")
+        func = r.get("func", "")
+        cnt = r.get("cnt", 1)
+        summary = str(r.get("summary") or "").replace("\n", " ").strip()[:140]
+        if not summary:
+            continue
+        line = f"- [{skill}/{func} ×{cnt}] {summary}"
+        if total + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def memory_context(limit: int = 5) -> str:
+    """正反馈记忆检索：只查询 ok=1 的高频成功记录（过滤失败噪音），按频次与近期度排序。"""
+    try:
+        with _db() as c, c.cursor(pymysql.cursors.DictCursor) as cur:
+            cur.execute(
+                "SELECT skill, func, summary, COUNT(*) AS cnt, MAX(id) AS last_id "
+                "FROM skill_memory WHERE ok = 1 AND func IN ('query_data', 'validate_inject') "
+                "GROUP BY skill, func, summary "
+                "ORDER BY cnt DESC, last_id DESC LIMIT %s",
+                (limit,),
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        return format_memory_rows(rows)
+    except Exception:  # noqa: BLE001
+        return ""

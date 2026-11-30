@@ -1,6 +1,6 @@
 ---
 name: data-query
-description: 业务数据查询技能。查询销售订单/采购订单/库存数据（指标汇总、分组对比、结构探索、表统计）。当用户询问销售额/订单数/采购额/库存量等业务指标，或问『有什么数据/什么表/数据范围』时使用。数据范围 2026-10-24 ~ 2026-11-23。
+description: 业务数据查询技能。支持销售/采购/库存单指标与多指标同查、Top N 排序、同环比与自定义日期区间、按用户口径公式计算、库表结构探索及已有 artifact_ref 二次筛选复用。不用于公网检索或文件导出。
 ---
 # 数据查询技能
 
@@ -27,7 +27,9 @@ description: 业务数据查询技能。查询销售订单/采购订单/库存�
 完整契约（合法指标/维度/过滤字段/时间宏/物理列名映射）以 `references/plan_schema.md` 为唯一真相——由语义层 semantic_v1.yaml 自动生成（sync_semantic --apply/--rollback 会重生成），不要在本文件重复罗列字段。
 
 - **query_data(plan_json, draw, chart_type)**：Plan JSON 语义层查询，口径有保障，优先使用
-  - metric / dimensions / filters / time_macro 的合法取值：一律以 plan_schema.md 为准（其中 order_month 为月粒度，按月趋势优先用它）
+  - 支持单指标 `metric` 或同数据源多指标 `metrics: ["sales_amount", "sales_orders"]`
+  - 支持 `order_by: {"field": ..., "direction": "asc"|"desc"}`、`limit: N`（Top N / 垫底排行）与 `date_range: ["YYYY-MM-DD", "YYYY-MM-DD"]`
+  - metric / dimensions / filters / time_macro 的合法取值：一律以 plan_schema.md 为准（支持 order_date / order_week / order_month）
   - filters 形如 [{field, op, value}]，field 须在 plan_schema.md 过滤字段白名单内
   - draw：分布/趋势/占比/对比类多行数据 true；结构/单值/清单 false
   - chart_type：bar/pie/line/auto
@@ -38,7 +40,7 @@ description: 业务数据查询技能。查询销售订单/采购订单/库存�
 ## 决策规则
 1. 语义层能表达（指标+维度+过滤都在 plan_schema.md 内）→ query_data（口径有保障，优先）
 2. 同环比问题（环比/同比/比上月/比去年/增长多少）：单次 query_data 即可——在 plan JSON 中加 "compare": "mom"（环比）或 "compare": "yoy"（同比），time_macro 任意填（服务端自动按口径覆盖）。结果里会带 compare 字段：periods（两期实际日期范围）+ 按维度对齐的 current/previous/growth_pct（增幅百分比由代码计算，不要自己心算）。口径为同期对齐：本月 1 日至今 vs 上月同天数（mom）或去年同月同天数（yoy），回复时须带上两期日期范围说明口径；growth_pct 为 null 表示上期无数据或为 0（如同比去年同期早于数据起点），不得编造
-3. 语义层表达不了（主数据统计/单价走势/占比计算/跨表计算）→ free_query 写 SELECT
+3. **已知 vs 未知指标边界**：语义层已定义的指标、以及用户已在问题中写明算法或本会话已确认口径的指标，**一律直接查数计算，不要反问**；**仅当**遇到语义层未定义且口径未知的指标时，才反问请用户描述怎么算（回复末尾加 `【待确认】`）。拿到用户算法后，同数据源直接转 `query_data` 的 `datasource` + `custom_metrics: [{"name": "...", "formula": "..."}]` 自动计算出数，跨事实表再走 `free_query` 或分步计算
 4. 不确定数据结构 → 先 explore_schema 再回来查询
 5. 用户问法有歧义（没说清指标/时间范围/对象）→ 先用选项式反问澄清，不要猜测
 
