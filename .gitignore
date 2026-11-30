@@ -24,3 +24,4 @@ semantic/schema_snapshot.json
 .DS_Store
 .vscode/
 .idea/
+logs/
