@@ -61,6 +61,55 @@ def semantic_labels() -> dict[str, str]:
     return labels
 
 
+
+def semantic_starters(sem: dict | None = None) -> list[dict]:
+    """根据当前 semantic_v1.yaml 动态生成 4 张开局推荐卡片，换任意业务库都能自动适配。"""
+    sem = sem or load_semantic()
+    metrics = sem.get("metrics") or {}
+    dims = sem.get("dimensions") or {}
+    if not metrics:
+        return [
+            {"title": "🔎 探索业务数据", "query": "当前有哪些业务表和字段可以查询？"},
+            {"title": "📊 统计数据概况", "query": "帮我查看各业务表的数据量与时间范围"},
+        ]
+    # 取主数据源及前两个指标
+    m_items = [(k, v) for k, v in metrics.items() if isinstance(v, dict)]
+    m0_k, m0 = m_items[0]
+    ds0 = m0.get("datasource", "")
+    m0_name = str(m0.get("name") or m0_k)
+    same_ds_metrics = [(k, str(v.get("name") or k)) for k, v in m_items if v.get("datasource") == ds0]
+    m1_name = same_ds_metrics[1][1] if len(same_ds_metrics) > 1 else ""
+
+    # 找适用于该数据源的常规维度与时间维度
+    cat_dims = [str(v.get("name") or k) for k, v in dims.items()
+                if isinstance(v, dict) and ds0 in (v.get("applies_to") or []) and not v.get("is_time")]
+    time_dims = [str(v.get("name") or k) for k, v in dims.items()
+                 if isinstance(v, dict) and ds0 in (v.get("applies_to") or []) and v.get("is_time")]
+    d0 = cat_dims[0] if cat_dims else ""
+    t0 = time_dims[0] if time_dims else ""
+
+    cards: list[dict] = []
+    if d0 and m1_name:
+        cards.append({"title": f"📊 按{d0}多指标对比", "query": f"按{d0}对比{m0_name}和{m1_name}"})
+    elif d0:
+        cards.append({"title": f"📊 按{d0}分布对比", "query": f"按{d0}对比{m0_name}"})
+    else:
+        cards.append({"title": f"🎯 核心指标汇总", "query": f"汇总查询{m0_name}"})
+
+    if t0:
+        cards.append({"title": f"📈 {m0_name}趋势分析", "query": f"按{t0}查看{m0_name}走势"})
+    else:
+        cards.append({"title": f"🎯 {m0_name}环比分析", "query": f"本月{m0_name}环比怎么样"})
+
+    if d0:
+        cards.append({"title": "🔍 涨跌归因诊断", "query": f"对比各{d0}的{m0_name}变化，分析主要拉动和拖累因素"})
+    else:
+        cards.append({"title": "🔎 数据结构探索", "query": "当前有哪些业务表和指标可以查询？"})
+
+    cards.append({"title": "📑 生成分析报告", "query": f"汇总分析当前{m0_name}表现并生成结构化报告"})
+    return cards[:4]
+
+
 def _default_db_for(ds: str = "") -> str:
     """根据语义层 datasources 映射返回对应逻辑库名，兜底取首个配置库。"""
     sem = load_semantic()

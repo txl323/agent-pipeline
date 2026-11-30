@@ -152,7 +152,7 @@ SYSTEM_PROMPT = """你是一个能干的智能助手，通过技能（skills）�
 5. 失败自愈与反早退铁律：工具返回失败、空结果或仅是部分摘要时，**严禁直接回复“无法联网/无法获取/做不到/不支持”**——必须根据工具恢复提示切换策略重试（换关键词、改用 `fetch_url` 直连权威公开页面、或改用 `LIKE`/`table_stats` 核对口径），至少尝试一种备选路径仍受阻后再如实说明具体障碍；
 6. 歧义与未知指标处理：语义层已预设的指标、或用户已说明算法/本会话已确认过口径的指标，直接查询计算，严禁多余反问；仅当用户询问语义层未定义且口径未知的业务指标（如自定毛利率、复购率等）或问法存在真实歧义时，才先反问让用户描述计算公式（回复末尾加【待确认】），收到后立即自动计算并出数；
 7. 两套出图机制 + AI 主动图表提示：
-   - **默认智能组（用户未指定图型）**：多行数据 `draw=true`，按特征选 `chart_type`——时间走势用 `line`、单维正数占比(≤8项)用 `pie`、长名称排行用 `barh`、普通对比用 `bar`、双指标量纲悬殊用 `dual`、二维交叉用 `stacked`；单行指标/结构探索/中间查询 `draw=false`（单行自动内嵌 KPI 卡）；
+   - **按需出图与默认智能组**：出几张图完全由用户需求决定——**用于探索结构、算上期基数、或归因拆解的中间辅助查询一律 `draw=false`**；仅对直接服务于用户最终要看的视角设 `draw=true`（用户问 1 个视角出 1 张，要看多视角才出多张）。多行数据按特征选 `chart_type`（趋势 `line`、正数占比≤8项 `pie`、长名排行 `barh`、对比 `bar`、双指标悬殊 `dual`、二维交叉 `stacked`）；单行自动内嵌 KPI 卡；
    - **用户显式组（用户明确要求某图型）**：严格按用户指定执行，绝不擅自改图型——基础图型（`bar`/`barh`/`line`/`pie`/`dual`/`stacked`/`scatter`）直接传对应 `chart_type`；高级图型（热力图/箱线图/分面/多图层）先 `load_skill("chart")` 编写不含 `data` 的 Vega-Lite spec 并调用 `validate_inject` 校验注入；
    - **AI 主动图表提示**：若用户指定图型与数据硬冲突（如含负数画饼图、单行画趋势图），说明原因并给出最合适替代图；若软不适配（如超过 10 项画饼图），照常出图并主动附一句简短优化建议（如“分类较多饼图偏挤，可在画布右上角一键切为水平条形图”）。
 8. 导出门槛：export_csv 仅在用户消息中出现明确导出意图（导出/下载/保存文件/要 CSV/拿明细文件）时才可使用；用户只是想看数据时一律用 data-query 查询展示，禁止擅自导出文件；意图模糊时先反问确认；
@@ -196,7 +196,7 @@ def _build_skill_tools(skills: dict) -> tuple[list[dict], dict, dict]:
             funcs = sk.load_scripts()
         except Exception:  # noqa: BLE001
             continue
-        _INTERNAL_HELPERS = {"validate_inject_detail", "validate_public_url"}
+        _INTERNAL_HELPERS = {"validate_inject_detail", "validate_public_url", "process_upload", "load_uploaded_artifact"}
         for fname, fn in funcs.items():
             if fname in registry:
                 continue
@@ -253,6 +253,21 @@ _PARAM_SCHEMAS = {
                               "current_qty": {"type": "number", "description": "本期总数量/订单数"},
                               "previous_amount": {"type": "number", "description": "上期总金额"},
                               "previous_qty": {"type": "number", "description": "上期总数量/订单数"}}, ["current_amount", "current_qty", "previous_amount", "previous_qty"]),
+    "read_document": ({"file_id": {"type": "string", "description": "已上传文档的 file_id"},
+                      "start_chunk": {"type": "integer", "description": "起始段落索引（默认 0）"},
+                      "limit": {"type": "integer", "description": "一次读取段数（默认 5，最大 10）"}}, ["file_id"]),
+    "search_document": ({"file_id": {"type": "string", "description": "已上传文档的 file_id"},
+                        "query": {"type": "string", "description": "检索关键词或问题"},
+                        "top_k": {"type": "integer", "description": "返回最相关段数（默认 4）"}}, ["file_id", "query"]),
+    "analyze_trend_correlation": ({"artifact_ref": {"type": "string", "description": "已有查询结果 artifact_ref"},
+                                    "x_col": {"type": "string", "description": "时间或顺序维度列（可选）"},
+                                    "y_col": {"type": "string", "description": "主预测指标列（可选）"},
+                                    "y2_col": {"type": "string", "description": "用于算相关性的第二指标列（可选）"},
+                                    "forecast_periods": {"type": "integer", "description": "向后预测期数（默认 3）"}}, ["artifact_ref"]),
+    "analyze_mix_shift": ({"current_ref": {"type": "string", "description": "本期查询结果 artifact_ref"},
+                           "previous_ref": {"type": "string", "description": "对比期查询结果 artifact_ref"},
+                           "dim_col": {"type": "string", "description": "结构维度列（可选）"},
+                           "value_col": {"type": "string", "description": "数值列（可选）"}}, ["current_ref", "previous_ref"]),
     "publish_report": ({"conclusion": {"type": "string", "description": "1-2 句核心总结论"},
                         "findings": {"type": "array", "items": {"type": "string"}, "description": "关键发现列表"},
                         "evidence": {"type": "array", "items": {"type": "string"}, "description": "真实数据证据列表"},
@@ -318,6 +333,10 @@ def _human_tool_label(fname: str, args: dict) -> str:
         return "执行双期涨跌归因拆解"
     if fname == "analyze_price_volume":
         return "执行量价双因素拆分（销量 vs 均价）"
+    if fname == "analyze_trend_correlation":
+        return "执行趋势外推预测与相关性计算"
+    if fname == "analyze_mix_shift":
+        return "执行两期结构占比变化分析"
     if fname == "publish_report":
         return "生成结构化分析报告卡片"
     if fname == "export_csv":
@@ -326,6 +345,10 @@ def _human_tool_label(fname: str, args: dict) -> str:
         return f"检索公网信息：{str(args.get('query', ''))[:30]}"
     if fname == "fetch_url":
         return f"抓取网页正文：{str(args.get('url', ''))[:40]}"
+    if fname == "read_document":
+        return f"阅读上传文档：{args.get('file_id', '')}（第 {args.get('start_chunk', 0)} 段起）"
+    if fname == "search_document":
+        return f"检索文档关键段落：{str(args.get('query', ''))[:30]}"
     return f"执行工具：{fname}"
 
 
@@ -349,12 +372,22 @@ def _human_tool_summary(fname: str, result) -> tuple[bool, str]:
             return True, f"总变化 {result.get('total_delta')}（{result.get('total_growth_pct')}%）"
         if fname == "analyze_price_volume":
             return True, f"{result.get('driver', '')}（量变 {result.get('volume_effect')} / 价变 {result.get('price_effect')}）"
+        if fname == "analyze_trend_correlation":
+            tr = result.get("trend") or {}
+            return True, f"{tr.get('direction', '')}（R²={tr.get('r_squared')}）"
+        if fname == "analyze_mix_shift":
+            tg = (result.get("top_gainers") or [{}])[0]
+            return True, f"最大份额扩张：{tg.get('label', '—')} (+{tg.get('share_diff_pp', 0)}pp)"
         if fname == "publish_report":
             return True, "结构化分析报告已推送到右侧画布"
         if fname == "export_csv":
             return True, f"已导出 {result.get('row_count', 0)} 行至 {result.get('download_url') or result.get('file', '')}"
         if fname == "inspect_result":
             return True, f"命中 {result.get('matched_count', 0)} 行（当前展示 {result.get('row_count', 0)} 行）"
+        if fname == "read_document":
+            return True, f"已读取《{result.get('filename', '')}》{len(result.get('chunks') or [])}/{result.get('total_chunks', 0)} 段"
+        if fname == "search_document":
+            return True, f"在《{result.get('filename', '')}》匹配到 {len(result.get('matches') or [])} 个相关段落"
         return True, "执行完成"
     if isinstance(result, list):
         return True, f"返回 {len(result)} 条结果"
@@ -456,7 +489,8 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                            plan: dict | None = None, sid: str = "",
                            user_regions: list[str] | None = None,
                            thread_id: str = "",
-                           confirm_handler: Callable[[dict], Any] | None = None):
+                           confirm_handler: Callable[[dict], Any] | None = None,
+                           initial_artifacts: dict[str, dict] | None = None):
     """LangGraph 原生流式主入口：异步生成器，逐项产出 (event, payload)。
 
     - LLM token 流由 graph.astream(stream_mode=["messages","custom"]) 框架事件路由：
@@ -688,7 +722,7 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
                     return idx, {"ok": False, "error": "用户已拒绝本次查询"}, t0, True
             try:
                 _ctx = {"user_regions": user_regions, "sid": sid, "artifact_results": cur_artifacts}
-                if fname in ("query_data", "free_query", "export_csv", "inspect_result", "analyze_distribution", "analyze_variance"):
+                if fname in ("query_data", "free_query", "export_csv", "inspect_result", "analyze_distribution", "analyze_variance", "analyze_trend_correlation", "analyze_mix_shift"):
                     res = await asyncio.to_thread(fn, **args, _ctx=_ctx)
                 elif fname == "validate_inject":
                     target_ref = str(args.get("artifact_ref") or "").strip()
@@ -937,7 +971,7 @@ async def run_agent_stream(messages: list[dict], mode: str = "standard",
         "messages": hist, "trace": [], "evidences": [],
         "verify_rounds": 0, "steps": 0, "pending_calls": [], "final_reply": "",
         "loaded_skills": [], "chart_candidates": [], "last_query_result": {},
-        "artifact_results": {}, "report": None, "good_plan": "",
+        "artifact_results": dict(initial_artifacts or {}), "report": None, "good_plan": "",
     }
     # 原生流式主循环：一次 graph.astream 跑完整张图（recursion_limit 兜底步数上限），
     # messages 模式路由 LLM 逐 token 流，custom 模式透传节点内 get_stream_writer 业务事件。

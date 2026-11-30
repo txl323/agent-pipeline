@@ -111,6 +111,45 @@ description: 高级定制图表技能（Vega-Lite）。仅在需要双轴图、�
 }
 ```
 
+
+### 模板 6：双指标相关性散点图（适合看销量与销售额、订单数与客单价相关性）
+```json
+{
+  "mark": {"type": "point", "filled": true, "size": 90, "opacity": 0.8},
+  "encoding": {
+    "x": {"field": "sales_orders", "type": "quantitative", "title": "订单数"},
+    "y": {"field": "sales_amount", "type": "quantitative", "title": "销售额"},
+    "color": {"field": "customer_region", "type": "nominal"},
+    "tooltip": [
+      {"field": "customer_region", "type": "nominal"},
+      {"field": "sales_orders", "type": "quantitative"},
+      {"field": "sales_amount", "type": "quantitative"}
+    ]
+  }
+}
+```
+
+### 模板 7：带均值参考线的达标对比图（柱状 + 平均线叠加）
+```json
+{
+  "layer": [
+    {
+      "mark": {"type": "bar", "cornerRadiusTopLeft": 4, "cornerRadiusTopRight": 4, "color": "#4a6cf7"},
+      "encoding": {
+        "x": {"field": "customer_region", "type": "nominal", "sort": "-y"},
+        "y": {"field": "value", "type": "quantitative"}
+      }
+    },
+    {
+      "mark": {"type": "rule", "color": "#ef4444", "strokeDash": [4, 4], "strokeWidth": 2},
+      "encoding": {
+        "y": {"aggregate": "mean", "field": "value", "type": "quantitative"}
+      }
+    }
+  ]
+}
+```
+
 ## 常见报错自纠
 - `field 不存在于结果列 [...]` → 直接对照返回里的 `columns` 字段替换（单指标查数时数值列名为 `value`，多指标时为指标英文名如 `sales_amount`）；
 - `spec 不得包含 data 字段` → 删除整个 `"data"` 键后重试。

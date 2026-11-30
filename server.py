@@ -20,7 +20,7 @@ import uuid
 
 import pymysql
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -125,6 +125,7 @@ class ChatRequest(BaseModel):
     mode: str = "standard"  # off / standard / deep
     user_regions: list[str] | None = None  # 区域权限（服务端注入，None 不受限）
     auto_approve_readonly: bool = False  # 只读免确认开关（前端切换，开启时确认门直接放行）
+    attachments: list[dict] = Field(default_factory=list)  # 已上传附件列表
 
 
 class ConfirmRequest(BaseModel):
@@ -459,6 +460,21 @@ def _maybe_compress(messages: list[dict]) -> list[dict]:
 
 # ---------------- 接口 ----------------
 
+@app.post("/api/upload", dependencies=[Depends(_require_auth)])
+async def upload_file(file: UploadFile = File(...), sid: str = "") -> dict:
+    """上传分析文件（CSV/XLSX/PDF/DOCX/TXT/MD/JSON），表格生成 artifact_ref，文档切分 chunks。"""
+    import importlib.util
+    fa_path = os.path.join(BASE_DIR, "skills", "file-analysis", "scripts", "file_analysis.py")
+    spec = importlib.util.spec_from_file_location("file_analysis_mod", fa_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    raw = await file.read()
+    res = await asyncio.to_thread(mod.process_upload, file.filename or "", raw, sid)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error", "文件解析失败"))
+    return res
+
+
 @app.get("/api/exports/{filename}", dependencies=[Depends(_require_auth)])
 def download_export(filename: str) -> FileResponse:
     """下载 exports/ 目录下的导出文件（防目录穿越 + 需鉴权）。"""
@@ -508,7 +524,7 @@ def index() -> FileResponse:
 def get_semantic_labels() -> dict:
     """返回语义层字段中文名映射（仅含展示标签，绝不暴露任何物理库表与 SQL）。"""
     import nlsql
-    return {"version": nlsql.semantic_version(), "labels": nlsql.semantic_labels()}
+    return {"version": nlsql.semantic_version(), "labels": nlsql.semantic_labels(), "starters": nlsql.semantic_starters()}
 
 
 @app.get("/api/conversations", dependencies=[Depends(_require_auth)])
@@ -632,7 +648,40 @@ async def chat(req: ChatRequest, request: Request, auth_ctx: dict = Depends(_req
 
     mode = req.mode if req.mode in ("off", "standard", "deep") else "standard"
     user_regions = _resolve_regions(auth_ctx, req.user_regions)  # 鉴权开启时强制由服务端注入
-    data["messages"].append({"role": "user", "content": req.message})
+    # 预处理已上传附件：注入元信息并预加载表格 artifact_ref 供直接计算/出图
+    initial_artifacts: dict[str, dict] = {}
+    attach_notes: list[str] = []
+    if req.attachments:
+        import importlib.util
+        fa_path = os.path.join(BASE_DIR, "skills", "file-analysis", "scripts", "file_analysis.py")
+        spec = importlib.util.spec_from_file_location("file_analysis_mod", fa_path)
+        fa_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fa_mod)
+        for att in req.attachments[:5]:
+            fid = str(att.get("file_id") or "").strip()
+            loaded = fa_mod.load_uploaded_artifact(fid) if fid else None
+            if not loaded:
+                continue
+            if loaded.get("kind") == "table" and loaded.get("artifact_ref"):
+                aref = str(loaded["artifact_ref"])
+                initial_artifacts[aref] = {
+                    "ok": True,
+                    "columns": loaded.get("columns", []),
+                    "rows": loaded.get("rows", []),
+                    "row_count": loaded.get("row_count", 0),
+                }
+                attach_notes.append(
+                    f"[已上传表格] {loaded.get('filename')} (artifact_ref={aref}, 共 {loaded.get('row_count')} 行, 列={loaded.get('columns')})"
+                )
+            elif loaded.get("kind") == "document":
+                attach_notes.append(
+                    f"[已上传文档] {loaded.get('filename')} (file_id={fid}, 共 {loaded.get('chunk_count')} 段/{loaded.get('total_chars')} 字)"
+                )
+
+    user_msg_stored = req.message
+    if attach_notes:
+        user_msg_stored = req.message + "\n\n" + "\n".join(attach_notes)
+    data["messages"].append({"role": "user", "content": user_msg_stored})
     # 送入模型的消息剥离图表/报告标记，避免污染上下文
     messages = [
         {"role": m["role"], "content": (m["content"] or "").split("<!--THINK:")[0].split("<!--CHART:")[0].split("<!--KPI:")[0].split("<!--REPORT:")[0].rstrip()}
@@ -704,7 +753,8 @@ async def chat(req: ChatRequest, request: Request, auth_ctx: dict = Depends(_req
             nonlocal plan_step, report, final_result
             async for ev, data in run_agent_stream(messages, mode=mode, plan=plan,
                                                     sid=sid, user_regions=user_regions,
-                                                    thread_id=sid, confirm_handler=confirm_handler):
+                                                    thread_id=sid, confirm_handler=confirm_handler,
+                                                    initial_artifacts=initial_artifacts):
                 if ev == "chart":
                     charts.append(data)
                 elif ev == "kpi":

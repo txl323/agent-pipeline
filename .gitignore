@@ -13,6 +13,7 @@ venv/
 
 # Runtime artifacts & exports
 exports/
+uploads/
 *.db
 *.sqlite
 *.sqlite3
@@ -24,4 +25,3 @@ semantic/schema_snapshot.json
 .DS_Store
 .vscode/
 .idea/
-logs/

@@ -246,3 +246,165 @@ def analyze_price_volume(current_amount: float, current_qty: float,
         "driver": "销量驱动为主" if abs(vol_eff) >= abs(price_eff) else "均价驱动为主",
         "formula": "量变影响=(Q1-Q0)×P0，价变影响=(P1-P0)×Q1，两者之和严格等于总金额变化",
     }
+
+
+def analyze_trend_correlation(artifact_ref: str, x_col: str = "", y_col: str = "",
+                              y2_col: str = "", forecast_periods: int = 3,
+                              _ctx: dict | None = None) -> dict:
+    """时间趋势线性回归外推预测 + 双指标 Pearson 相关系数分析。"""
+    data = _load_artifact(artifact_ref, _ctx)
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return {"ok": False, "error": (data or {}).get("error", f"artifact 不存在: {artifact_ref}")}
+    cols = list(data.get("columns") or [])
+    rows = list(data.get("rows") or [])
+    if len(rows) < 2:
+        return {"ok": False, "error": "至少需要 2 行数据才能进行趋势或相关性分析"}
+
+    num_cols = []
+    dim_cols = []
+    for i, c in enumerate(cols):
+        sample = [r[i] for r in rows[:10] if i < len(r) and r[i] is not None and r[i] != ""]
+        if sample and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in sample):
+            num_cols.append(c)
+        else:
+            dim_cols.append(c)
+
+    yc = y_col or (num_cols[0] if num_cols else "")
+    if not yc or yc not in cols:
+        return {"ok": False, "error": f"无效数值列 y_col={yc}，可选: {cols}"}
+    yi = cols.index(yc)
+
+    xc = x_col or (dim_cols[0] if dim_cols else "")
+    xi = cols.index(xc) if (xc and xc in cols) else -1
+
+    y_vals = []
+    x_labels = []
+    for idx, r in enumerate(rows):
+        yv = r[yi] if yi < len(r) else None
+        if isinstance(yv, (int, float)) and not isinstance(yv, bool):
+            y_vals.append(float(yv))
+            x_labels.append(str(r[xi]) if (xi >= 0 and xi < len(r)) else str(idx + 1))
+
+    n = len(y_vals)
+    if n < 2:
+        return {"ok": False, "error": "有效数值点不足 2 个"}
+
+    # 线性回归 y = a + b*t (t = 0..n-1)
+    xs = list(range(n))
+    mx = sum(xs) / n
+    my = sum(y_vals) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, y_vals))
+    slope = (sxy / sxx) if sxx > 0 else 0.0
+    intercept = my - slope * mx
+    ss_tot = sum((y - my) ** 2 for y in y_vals)
+    ss_res = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, y_vals))
+    r2 = round(1 - ss_res / ss_tot, 4) if ss_tot > 0 else 1.0
+
+    fp = max(1, min(int(forecast_periods or 3), 12))
+    forecasts = [
+        {"period_offset": f"+{k}", "predicted": round(intercept + slope * (n - 1 + k), 2)}
+        for k in range(1, fp + 1)
+    ]
+
+    rel_slope = abs(slope) / abs(my) if my else 0.0
+    if rel_slope < 0.01:
+        trend_dir = "整体平稳"
+    elif slope > 0:
+        trend_dir = "呈上升趋势"
+    else:
+        trend_dir = "呈下降趋势"
+
+    out: dict = {
+        "ok": True,
+        "artifact_ref": artifact_ref,
+        "x_col": xc or "index",
+        "y_col": yc,
+        "points": n,
+        "trend": {
+            "direction": trend_dir,
+            "slope_per_period": round(slope, 2),
+            "r_squared": r2,
+            "start_value": round(y_vals[0], 2),
+            "end_value": round(y_vals[-1], 2),
+            "forecasts": forecasts,
+        },
+    }
+
+    # 双指标 Pearson 相关性分析
+    y2c = y2_col or (num_cols[1] if len(num_cols) >= 2 and num_cols[1] != yc else "")
+    if y2c and y2c in cols:
+        y2i = cols.index(y2c)
+        pairs = [
+            (float(r[yi]), float(r[y2i]))
+            for r in rows
+            if yi < len(r) and y2i < len(r)
+            and isinstance(r[yi], (int, float)) and not isinstance(r[yi], bool)
+            and isinstance(r[y2i], (int, float)) and not isinstance(r[y2i], bool)
+        ]
+        if len(pairs) >= 3:
+            a_v = [p[0] for p in pairs]
+            b_v = [p[1] for p in pairs]
+            ma, mb = sum(a_v) / len(a_v), sum(b_v) / len(b_v)
+            num = sum((a - ma) * (b - mb) for a, b in pairs)
+            den = math.sqrt(sum((a - ma) ** 2 for a in a_v) * sum((b - mb) ** 2 for b in b_v))
+            pearson = round(num / den, 4) if den > 0 else 0.0
+            abs_r = abs(pearson)
+            strength = "强" if abs_r >= 0.7 else ("中等" if abs_r >= 0.4 else "弱")
+            sign = "正相关" if pearson >= 0 else "负相关"
+            out["correlation"] = {
+                "col_a": yc,
+                "col_b": y2c,
+                "pearson_r": pearson,
+                "interpretation": f"{strength}{sign}",
+            }
+    return out
+
+
+def analyze_mix_shift(current_ref: str, previous_ref: str, dim_col: str = "",
+                      value_col: str = "", _ctx: dict | None = None) -> dict:
+    """两期结构占比变化分析（Mix Shift）：定位份额扩张与萎缩最明显的维度项。"""
+    cur = _load_artifact(current_ref, _ctx)
+    prev = _load_artifact(previous_ref, _ctx)
+    if not isinstance(cur, dict) or cur.get("ok") is False:
+        return {"ok": False, "error": f"本期数据无效: {(cur or {}).get('error', current_ref)}"}
+    if not isinstance(prev, dict) or prev.get("ok") is False:
+        return {"ok": False, "error": f"对比期数据无效: {(prev or {}).get('error', previous_ref)}"}
+
+    c_di, c_vi, c_err = _pick_cols(cur.get("columns") or [], cur.get("rows") or [], dim_col, value_col)
+    if c_err or c_di < 0:
+        return {"ok": False, "error": c_err or "需要至少一个维度列"}
+    p_di, p_vi, p_err = _pick_cols(prev.get("columns") or [], prev.get("rows") or [], dim_col, value_col)
+    if p_err or p_di < 0:
+        return {"ok": False, "error": p_err or "需要至少一个维度列"}
+
+    cur_map: dict[str, float] = {}
+    for r in cur.get("rows") or []:
+        k = str(r[c_di])
+        cur_map[k] = cur_map.get(k, 0.0) + (float(r[c_vi]) if isinstance(r[c_vi], (int, float)) else 0.0)
+    prev_map: dict[str, float] = {}
+    for r in prev.get("rows") or []:
+        k = str(r[p_di])
+        prev_map[k] = prev_map.get(k, 0.0) + (float(r[p_vi]) if isinstance(r[p_vi], (int, float)) else 0.0)
+
+    c_tot = sum(cur_map.values())
+    p_tot = sum(prev_map.values())
+    items = []
+    for k in dict.fromkeys(list(cur_map) + list(prev_map)):
+        c_sh = round(cur_map.get(k, 0.0) / c_tot * 100, 2) if c_tot else 0.0
+        p_sh = round(prev_map.get(k, 0.0) / p_tot * 100, 2) if p_tot else 0.0
+        items.append({
+            "label": k,
+            "current_share_pct": c_sh,
+            "previous_share_pct": p_sh,
+            "share_diff_pp": round(c_sh - p_sh, 2),
+        })
+    items.sort(key=lambda x: x["share_diff_pp"], reverse=True)
+    return {
+        "ok": True,
+        "dim_col": (cur.get("columns") or [])[c_di],
+        "value_col": (cur.get("columns") or [])[c_vi],
+        "top_gainers": [x for x in items if x["share_diff_pp"] > 0][:5],
+        "top_losers": sorted([x for x in items if x["share_diff_pp"] < 0], key=lambda x: x["share_diff_pp"])[:5],
+        "items": items[:20],
+    }

@@ -162,6 +162,35 @@ def _apply_cn_titles(node, titles: dict[str, str] | None = None) -> None:
 
 
 
+
+def _apply_quant_formats(node) -> None:
+    """为定量坐标轴自动补全千分位数字格式化，提升可读性。"""
+    if isinstance(node, dict):
+        enc = node.get("encoding")
+        if isinstance(enc, dict):
+            for ch in ("x", "y"):
+                spec_ch = enc.get(ch)
+                if isinstance(spec_ch, dict) and spec_ch.get("type") == "quantitative":
+                    ax = dict(spec_ch.get("axis") or {})
+                    ax.setdefault("format", ",.2~f")
+                    spec_ch["axis"] = ax
+            tt = enc.get("tooltip")
+            if isinstance(tt, list):
+                for item in tt:
+                    if isinstance(item, dict) and item.get("type") == "quantitative":
+                        item.setdefault("format", ",.2~f")
+        for key in ("layer", "facet", "spec", "concat", "vconcat", "hconcat", "repeat"):
+            child = node.get(key)
+            if isinstance(child, dict):
+                _apply_quant_formats(child)
+            elif isinstance(child, list):
+                for c in child:
+                    _apply_quant_formats(c)
+    elif isinstance(node, list):
+        for c in node:
+            _apply_quant_formats(c)
+
+
 def _ensure_tooltips(node) -> None:
     """递归为每个 mark 开启 tooltip（并给无 point 的 line 补 point），确保双轴/单图悬停必有数值提示。"""
     if isinstance(node, dict):
@@ -208,6 +237,7 @@ def _apply_defaults(out: dict) -> None:
     out["config"] = cfg
     _apply_cn_titles(out)
     _ensure_tooltips(out)
+    _apply_quant_formats(out)
 
 
 def validate_inject_detail(spec: dict, result: dict) -> tuple[dict | None, str]:

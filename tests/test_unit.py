@@ -484,6 +484,83 @@ def test_tool_recovery_and_refusal_guard():
     assert not agent_lg._is_premature_refusal("抱歉，网页均无法访问。", [{"tool": "web_search"}, {"tool": "fetch_url"}])
     assert not agent_lg._is_premature_refusal("华东销售额为 482,600。", [{"tool": "query_data"}])
 
+
+
+def test_dynamic_starters():
+    # Custom HR database schema (no sales / no 华东)
+    hr_sem = {
+        "metrics": {"headcount": {"name": "在职人数", "datasource": "hr"}},
+        "dimensions": {
+            "dept": {"name": "部门", "applies_to": ["hr"]},
+            "hire_month": {"name": "入职月份", "applies_to": ["hr"], "is_time": True},
+        },
+    }
+    cards = nlsql.semantic_starters(hr_sem)
+    assert len(cards) == 4
+    joined = " ".join(c["query"] for c in cards)
+    assert "在职人数" in joined and "部门" in joined and "华东" not in joined and "销售额" not in joined
+
+
+sys.path.insert(0, str(ROOT / "skills" / "file-analysis" / "scripts"))
+import file_analysis as fa_mod  # noqa: E402
+
+
+def test_file_upload_and_document_analysis():
+    # 1. CSV upload -> artifact_ref -> reused directly by data_analysis
+    csv_bytes = "区域,销售额\n华东,5000\n华南,3000\n华北,2000\n".encode("utf-8-sig")
+    up_tbl = fa_mod.process_upload("sales_upload.csv", csv_bytes, sid="s_test")
+    assert up_tbl["ok"] and up_tbl["kind"] == "table" and up_tbl["row_count"] == 3
+    loaded = fa_mod.load_uploaded_artifact(up_tbl["file_id"])
+    assert loaded and loaded["artifact_ref"] == up_tbl["artifact_ref"]
+    dist = da_mod.analyze_distribution(up_tbl["artifact_ref"], _ctx={"artifact_results": {up_tbl["artifact_ref"]: loaded}})
+    assert dist["ok"] and dist["total"] == 10000.0
+
+    # 2. Markdown/TXT document upload -> chunking -> read_document + search_document BM25
+    doc_text = "第一章 总览\n\n华东区本月订单增长迅速。\n\n" + ("无关填充内容 " * 160) + "\n\n第二章 风险\n\n供应链交付周期延长导致华北欠货。"
+    up_doc = fa_mod.process_upload("monthly_note.md", doc_text.encode("utf-8"), sid="s_test")
+    assert up_doc["ok"] and up_doc["kind"] == "document" and up_doc["chunk_count"] >= 2
+    rd = fa_mod.read_document(up_doc["file_id"], start_chunk=0, limit=2)
+    assert rd["ok"] and len(rd["chunks"]) == 2
+    srch = fa_mod.search_document(up_doc["file_id"], "华北欠货 供应链")
+    assert srch["ok"] and "华北欠货" in srch["matches"][0]["text"]
+
+    # Clean up test artifacts
+    for fid in (up_tbl["file_id"], up_doc["file_id"]):
+        fp = fa_mod.UPLOAD_DIR / f"{fid}.json"
+        if fp.exists():
+            fp.unlink()
+
+
+
+def test_trend_correlation_mix_and_chart_format():
+    ctx = {
+        "artifact_results": {
+            "ts": {
+                "ok": True,
+                "columns": ["order_month", "sales_amount", "sales_orders"],
+                "rows": [
+                    ["2026-08", 1000, 10],
+                    ["2026-09", 1200, 12],
+                    ["2026-10", 1400, 14],
+                    ["2026-11", 1600, 16],
+                ],
+            },
+            "cur": {"ok": True, "columns": ["channel", "value"], "rows": [["线上", 600], ["线下", 400]]},
+            "prev": {"ok": True, "columns": ["channel", "value"], "rows": [["线上", 300], ["线下", 700]]},
+        }
+    }
+    tc = da_mod.analyze_trend_correlation("ts", forecast_periods=2, _ctx=ctx)
+    assert tc["ok"] and tc["trend"]["direction"] == "呈上升趋势"
+    assert tc["trend"]["forecasts"][0]["predicted"] == 1800.0
+    assert tc["correlation"]["pearson_r"] == 1.0
+
+    ms = da_mod.analyze_mix_shift("cur", "prev", _ctx=ctx)
+    assert ms["ok"] and ms["top_gainers"][0]["label"] == "线上" and ms["top_gainers"][0]["share_diff_pp"] == 30.0
+
+    spec = {"mark": "bar", "encoding": {"x": {"field": "channel", "type": "nominal"}, "y": {"field": "value", "type": "quantitative"}}}
+    out = vega_spec.validate_inject(spec, ctx["artifact_results"]["cur"])
+    assert out["encoding"]["y"]["axis"]["format"] == ",.2~f"
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

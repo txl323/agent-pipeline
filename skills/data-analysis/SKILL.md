@@ -24,3 +24,5 @@ description: 深度数据分析与归因诊断技能。基于已有查询结果�
 - `analyze_variance(current_ref, previous_ref, dim_col="", value_col="", top_n=5)`
 
 - `analyze_price_volume(current_amount, current_qty, previous_amount, previous_qty)`：量价双因素闭合拆解（区分“卖得更多”还是“卖得更贵”，输出量变影响、价变影响及各自贡献占比）；若需进一步定位原因，可在发现核心拖累区域后追加下钻该区域的物料/客户维度。
+- `analyze_trend_correlation(artifact_ref, x_col="", y_col="", y2_col="", forecast_periods=3)`：时序线性回归斜率/R² 趋势外推预测，以及双指标 Pearson 相关系数分析
+- `analyze_mix_shift(current_ref, previous_ref, dim_col="", value_col="")`：两期结构占比变动分析（百分点 `pp` 变动，定位份额扩张与萎缩项）
