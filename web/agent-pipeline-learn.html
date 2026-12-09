@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent Pipeline 全链路学习文档</title>
+<style>
+:root {
+  --bg: #0d1117;
+  --surface: #161b22;
+  --border: #30363d;
+  --text: #c9d1d9;
+  --text-secondary: #8b949e;
+  --accent: #58a6ff;
+  --accent2: #79c0ff;
+  --green: #3fb950;
+  --yellow: #d2991d;
+  --red: #f85149;
+  --purple: #a371f7;
+  --code-bg: #1c2128;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', sans-serif; background: var(--bg); color: var(--text); line-height: 1.7; }
+.sidebar { position: fixed; top: 0; left: 0; width: 280px; height: 100vh; background: var(--surface); border-right: 1px solid var(--border); overflow-y: auto; padding: 20px 16px; z-index: 10; }
+.sidebar h2 { font-size: 15px; color: var(--accent2); margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.sidebar nav a { display: block; padding: 5px 8px; color: var(--text-secondary); text-decoration: none; font-size: 13px; border-radius: 4px; transition: all .15s; }
+.sidebar nav a:hover { color: var(--text); background: rgba(88,166,255,.08); }
+.sidebar nav a.sec { font-weight: 600; color: var(--accent); font-size: 13.5px; margin-top: 8px; }
+.main { margin-left: 280px; padding: 32px 48px; max-width: 1000px; }
+h1 { font-size: 32px; color: var(--accent2); margin-bottom: 4px; }
+h2 { font-size: 24px; color: var(--accent2); border-bottom: 1px solid var(--border); padding-bottom: 8px; margin: 40px 0 16px; }
+h3 { font-size: 18px; color: var(--green); margin: 28px 0 10px; }
+h4 { font-size: 15px; color: var(--purple); margin: 20px 0 8px; }
+p { margin: 10px 0; font-size: 15px; }
+ul, ol { margin: 8px 0 8px 24px; font-size: 15px; }
+li { margin: 4px 0; }
+code { background: var(--code-bg); padding: 2px 6px; border-radius: 4px; font-size: 13px; font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace; color: var(--yellow); }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 16px; overflow-x: auto; margin: 12px 0; font-size: 13px; line-height: 1.5; }
+pre code { background: none; padding: 0; color: var(--text); }
+.block { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px 20px; margin: 16px 0; }
+.block.info { border-left: 3px solid var(--accent); }
+.block.warn { border-left: 3px solid var(--yellow); }
+.block.danger { border-left: 3px solid var(--red); }
+.block.success { border-left: 3px solid var(--green); }
+table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+th { background: var(--surface); text-align: left; padding: 8px 12px; border: 1px solid var(--border); color: var(--accent2); }
+td { padding: 6px 12px; border: 1px solid var(--border); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; margin: 0 2px; }
+.tag.py { background: #306998; color: #ffd43b; }
+.tag.yaml { background: #3a5a40; color: #a7c957; }
+.tag.md { background: #5c4d7d; color: #e8dff5; }
+.tag.html { background: #9a3b1b; color: #f4a261; }
+.tag.sql { background: #1d4ed8; color: #bfdbfe; }
+.arch-diagram { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin: 16px 0; text-align: center; font-family: monospace; font-size: 13px; line-height: 2; white-space: pre; overflow-x: auto; color: var(--text-secondary); }
+.arch-diagram .hl { color: var(--accent); font-weight: bold; }
+.arch-diagram .hl2 { color: var(--green); }
+.arch-diagram .hl3 { color: var(--purple); }
+.arch-diagram .hl4 { color: var(--yellow); }
+@media (max-width: 900px) { .sidebar { display: none; } .main { margin-left: 0; padding: 16px; } }
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <h2>📖 Agent Pipeline 学习文档</h2>
+  <nav>
+    <a href="#overview" class="sec">一、项目总览</a>
+    <a href="#arch">架构全景图</a>
+    <a href="#dataflow" class="sec">二、全链路数据流</a>
+    <a href="#agent-lg" class="sec">三、agent_lg.py（Agent 核心）</a>
+    <a href="#agent-lg-struct">StateGraph 结构</a>
+    <a href="#agent-lg-checkpoint">Checkpointer 机制</a>
+    <a href="#agent-lg-plancache">Plan 缓存</a>
+    <a href="#agent-lg-confirm">确认门</a>
+    <a href="#agent-lg-agentstate">AgentState</a>
+    <a href="#agent-lg-prompts">SYSTEM_PROMPT</a>
+    <a href="#agent-lg-tools">工具集定义</a>
+    <a href="#agent-lg-agentnode">agent_node</a>
+    <a href="#agent-lg-skillnode">skill_node</a>
+    <a href="#agent-lg-verifynode">verify_node</a>
+    <a href="#agent-lg-route">路由逻辑</a>
+    <a href="#agent-lg-stream">run_agent_stream</a>
+    <a href="#server" class="sec">四、server.py（Web 服务）</a>
+    <a href="#server-auth">登录鉴权</a>
+    <a href="#server-session">会话持久化</a>
+    <a href="#server-sse">SSE 流式</a>
+    <a href="#nlsql" class="sec">五、nlsql.py（语义层）</a>
+    <a href="#nlsql-plan">Plan JSON 校验</a>
+    <a href="#nlsql-sql">SQL 编译</a>
+    <a href="#nlsql-guard">五重守门</a>
+    <a href="#nlsql-compare">同环比</a>
+    <a href="#skill-rt" class="sec">六、skill_runtime.py</a>
+    <a href="#skill-rt-disclosure">三层渐进披露</a>
+    <a href="#skill-rt-memory">技能记忆</a>
+    <a href="#sync-semantic" class="sec">七、sync_semantic.py</a>
+    <a href="#datasvc" class="sec">八、datasvc.py</a>
+    <a href="#dbapi" class="sec">九、dbapi.py</a>
+    <a href="#cli" class="sec">十、cli.py</a>
+    <a href="#skills" class="sec">十一、技能详解</a>
+    <a href="#skill-dq">data-query</a>
+    <a href="#skill-rp">report-summary</a>
+    <a href="#skill-fa">file-analysis</a>
+    <a href="#skill-ws">web-search</a>
+    <a href="#skill-ec">export-csv</a>
+    <a href="#skill-ch">chart</a>
+    <a href="#skill-da">data-analysis</a>
+    <a href="#semantic-yaml" class="sec">十二、semantic_v1.yaml</a>
+    <a href="#deploy" class="sec">十三、部署运维</a>
+    <a href="#summary" class="sec">十四、设计总结</a>
+  </nav>
+</aside>
+<main class="main">
+
+<h1>🤖 Agent Pipeline 全链路学习文档</h1>
+<p style="color:var(--text-secondary);font-size:14px;">FastAPI + LangGraph + DeepSeek + MySQL 企业级受控取数智能体 — 逐代码详解</p>
+<p style="color:var(--text-secondary);font-size:13px;">基于源码 <code>3a6c348</code> · 2026-12-01</p>
+
+<div class="block info">
+  <strong>📋 项目简介</strong><br>
+  Agent Pipeline 是一个企业级智能取数系统：用户用自然语言提问，Agent 通过 LangGraph StateGraph 编排 LLM 推理、技能工具执行、结果验证的全链路闭环，经由语义层（nlsql）将意图编译为安全 SQL 查询业务数据库，最终以 SSE 流式返回结果、图表和分析报告。
+</div>
+
+<h2 id="overview">一、项目总览</h2>
+
+<table>
+  <tr><th>维度</th><th>内容</th></tr>
+  <tr><td>框架</td><td>FastAPI + LangGraph + DeepSeek Chat</td></tr>
+  <tr><td>数据库</td><td>MySQL 8.0（业务库 bom_system / mdm_platform / sap_mock + 会话库 agent_pipeline）</td></tr>
+  <tr><td>核心特性</td><td>语义层安全查询、Checkpointer 断点续传、Plan 缓存加速、确认门审批、7 大技能模块、SSE 流式输出、区域权限隔离</td></tr>
+  <tr><td>服务端口</td><td>8007（主 FastAPI）、8004（dbapi 数据库浏览器）、8005（datasvc 数据服务）</td></tr>
+  <tr><td>语言</td><td>Python 3.14</td></tr>
+  <tr><td>核心文件数</td><td>约 20+（Python 模块 + 7 技能 SKILL.md + 7 技能脚本 + 语义层 YAML）</td></tr>
+</table>
+
+<h2 id="arch">架构全景图</h2>
+
+<div class="arch-diagram">
+┌──────────────────────────────────────────────────────────────┐
+│                       <span class="hl">用户浏览器</span>                              │
+│  /index.html  ──SSE──▶  /api/chat  ◀──Bearer Token 鉴权      │
+└──────────────────────────┬───────────────────────────────────┘
+                           │
+┌──────────────────────────▼───────────────────────────────────┐
+│                   <span class="hl2">server.py</span>（Web 服务层，906行）              │
+│  会话 MySQL 持久化 │ 上下文压缩 │ SSE 推送 │ 区域权限解析     │
+└──────────────────────────┬───────────────────────────────────┘
+                           │
+┌──────────────────────────▼───────────────────────────────────┐
+│                   <span class="hl">agent_lg.py</span>（Agent 核心，1172行）          │
+│  ┌──────────┐   ┌──────────┐   ┌──────────┐                  │
+│  │agent_node│──▶│skill_node│──▶│verify_node│  StateGraph      │
+│  └──────────┘   └──────────┘   └──────────┘    循环          │
+│  Checkpointer │ Plan缓存 │ 确认门 │ 工具集调度                │
+└──────────────────────────┬───────────────────────────────────┘
+                           │
+┌──────────────────────────▼───────────────────────────────────┐
+│              <span class="hl3">skill_runtime.py</span>（技能运行时，276行）           │
+│  SKILL.md 三层加载 │ memory_context │ 工具参数注入 _ctx        │
+└──────┬───────────────┬───────────────┬────────────────────────┘
+       │               │               │
+┌──────▼──┐  ┌────────▼────────┐  ┌───▼──────────┐
+│data-query│  │  web-search     │  │ data-analysis│  × 7 skills
+│ ──────── │  │  ──────────    │  │ ──────────── │
+│datasvc   │  │  httpx+Bing     │  │ numpy/scipy  │
+└────┬─────┘  └─────────────────┘  └──────────────┘
+     │
+┌────▼─────────────────────────────────────────────────────────┐
+│           <span class="hl4">datasvc.py</span> → <span class="hl4">nlsql.py</span>（语义层+数据服务，1037行）  │
+│  Plan JSON 白名单校验 → SQL 编译（权限下推+时间宏）→ EXPLAIN  │
+│  护栏 → 只读执行 → 脱敏 → artifact 留存 → compare 双期对比     │
+└──────────────────────────┬───────────────────────────────────┘
+                           │
+┌──────────────────────────▼───────────────────────────────────┐
+│              <span class="hl">MySQL</span>（bom_system / mdm_platform / sap_mock）    │
+│              业务库（只读） + agent_pipeline（会话/记忆）       │
+└──────────────────────────────────────────────────────────────┘
+</div>
+
+<h2 id="dataflow">二、全链路数据流</h2>
+
+<p>一次用户查询的完整生命周期（以『华东各区域销售额 Top 5』为例）：</p>
+
+<ol>
+  <li><strong>用户输入</strong>：通过 <code>index.html</code> 或 <code>cli.py</code> 发起自然语言查询</li>
+  <li><strong>server.py 接收</strong>：<code>/api/chat</code> 接口，Bearer Token 鉴权，加载会话历史</li>
+  <li><strong>agent_lg.run_agent_stream 启动</strong>：创建 StateGraph，初始化 AgentState（含 messages、user_query、user_regions 等）</li>
+  <li><strong>Plan 缓存命中检查</strong>：对用户问题做指纹（SHA256），若命中则直接复用 Plan JSON 并跳过首轮 agent_node</li>
+  <li><strong>agent_node（LLM 决策）</strong>：DeepSeek Chat 流式推理，输出 tool_call（query_data/explore_schema 等）</li>
+  <li><strong>定路由 → skill_node（工具执行）</strong>：skill_runtime 加载对应技能 SKILL.md，注入 _ctx（区域权限），执行脚本函数</li>
+  <li><strong>确认门拦截</strong>：若 Planner 判定需要确认（free_query / 高基维度），暂停并等待用户 approve</li>
+  <li><strong>datasvc → nlsql</strong>：Plan JSON → 语义层校验 → SQL 编译（区域权限 WHERE 下推 + 时间宏展开）→ EXPLAIN 护栏 → 只读执行 → 脱敏</li>
+  <li><strong>verify_node（数据充分性验证）</strong>：LLM 二次校验结果是否充分回答用户问题，不充分则 replan 重走 agent_node</li>
+  <li><strong>SSE 流式推回</strong>：thinking、tool_start/tool_end、kpi、chart、report、reply 等事件逐条推送前端</li>
+  <li><strong>前端渲染</strong>：Vega-Lite 图表、KPI 卡片、报告面板、Markdown 回复</li>
+</ol>
+
+<h2 id="agent-lg">三、agent_lg.py — Agent 核心引擎（1172 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：LangGraph 状态图编排中枢，管理 LLM 推理循环、工具调度、Plan 缓存、确认门、SSE 流式输出。
+</div>
+
+<h3 id="agent-lg-struct">3.1 StateGraph 拓扑结构</h3>
+
+<pre><code>START
+  │
+  ▼
+┌──────────┐  有缓存Plan   ┌─────────────┐
+│agent_node │─────────────▶│  skill_node   │
+│ (LLM推理) │              │ (工具执行)    │
+└─────┬─────┘              └──────┬────────┘
+      │ 无工具调用                  │
+      ▼                           ▼
+   __end__              ┌──────────────┐
+                        │ verify_node   │
+                        │ (数据验证)    │
+                        └──────┬────────┘
+                               │
+                    ┌──────────┴──────────┐
+                    │ 通过/达上限           │ 未通过
+                    ▼                     ▼
+                 __end__            agent_node (replan)</code></pre>
+
+<p><strong>编译方式</strong>：<code>workflow.compile(checkpointer=checkpointer)</code>，支持 AsyncSqliteSaver（持久化）或 MemorySaver（内存）两种 Checkpointer。</p>
+
+<h3 id="agent-lg-checkpoint">3.2 Checkpointer 机制</h3>
+
+<pre><code># 两种实现，通过环境变量 LANGGRAPH_STORE 切换
+LANGGRAPH_STORE = os.environ.get("LANGGRAPH_STORE", "memory")
+
+# 内存模式：重启丢失
+checkpointer = MemorySaver()
+
+# SQLite 持久化模式：断点续传
+checkpointer = AsyncSqliteSaver.from_conn_string("checkpoints.db")</code></pre>
+
+<p>每个 <code>thread_id</code>（即 session_id / sid）对应一条独立的状态轨迹。每次 agent 节点执行完毕，LangGraph 自动将 State 快照写入 Checkpointer，下次同一 sid 可从中断处继续。</p>
+
+<div class="block success">
+  <strong>✅ 设计要点</strong>：Checkpointer 实现了『对话可恢复』——即使用户刷新页面或服务重启，同一会话仍能恢复上下文继续推理，无需从头开始。
+</div>
+
+<h3 id="agent-lg-plancache">3.3 Plan 缓存机制</h3>
+
+<pre><code># 问题指纹：SHA256(user_query) 的前 16 字符
+fingerprint = hashlib.sha256(user_query.encode()).hexdigest()[:16]
+
+# 缓存 Key：fingerprint + semantic_version
+cache_key = f"{fingerprint}:{semantic_version}"
+
+# 缓存存储：进程内字典 _plan_cache（同时写入 MySQL skill_memory 表）
+_plan_cache: dict[str, dict] = {}</code></pre>
+
+<p><strong>工作流程</strong>：</p>
+<ol>
+  <li>用户提问 → 计算问题指纹 → 查找缓存</li>
+  <li><strong>命中</strong>：跳过 agent_node 推理，直接使用缓存的 Plan JSON 进入 skill_node 执行</li>
+  <li><strong>未命中</strong>：正常 agent_node → skill_node 流程，执行成功后缓存 Plan</li>
+  <li><strong>语义版本变更</strong>：缓存自动失效（version 不同意味着库表结构可能变化）</li>
+</ol>
+
+<div class="block success">
+  <strong>✅ 效果</strong>：高频问题（如同口径的『各区域销售额』）首轮 3-5 秒后，后续同类问题可降至 1-2 秒，直接跳过 LLM 推理阶段。
+</div>
+
+<h3 id="agent-lg-confirm">3.4 确认门（Confirm Gate）</h3>
+
+<p>当 LLM 生成以下敏感操作时，系统暂停并等待用户确认：</p>
+<ul>
+  <li><strong>free_query</strong>：绕过语义层的原始 SQL 查询</li>
+  <li><strong>高基维度</strong>：如查全部物料 × 全部客户的笛卡尔积</li>
+  <li><strong>大时间范围</strong>：可能返回海量数据</li>
+</ul>
+
+<pre><code>def _build_confirm_payload(state: AgentState) -> dict | None:
+    """从最近一条 assistant 消息中检测是否需要确认"""
+    last_msg = state["messages"][-1]
+    if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
+        for tc in last_msg.tool_calls:
+            if tc["name"] == "free_query":
+                return {"type": "free_query", ...}
+            args = tc.get("args", {})
+            if args.get("plan_json"):
+                plan = json.loads(args["plan_json"])
+                if _is_high_cardinality(plan):
+                    return {"type": "high_cardinality", ...}
+    return None</code></pre>
+
+<h3 id="agent-lg-agentstate">3.5 AgentState 结构</h3>
+
+<pre><code>class AgentState(TypedDict):
+    messages: Annotated[list, add_messages]     # LangGraph 消息栈（自动合并）
+    user_query: str                              # 原始用户问题
+    user_regions: list[str]                      # 用户可见区域（权限）
+    mode: str                                    # "default" / "deep"
+    sid: str                                     # 会话 ID
+    plan_json: str | None                        # 当前 Plan JSON
+    artifact_ref: str | None                     # 最新查询结果引用
+    verify_count: int                            # 验证轮次计数
+    confirm_payload: dict | None                 # 待确认操作
+    confirmed: bool                              # 确认状态
+    final_answer: str | None                     # 最终回答</code></pre>
+
+<p><code>messages</code> 使用 LangGraph 的 <code>add_messages</code> reducer，自动合并同类 ToolMessage，避免消息栈无限膨胀。</p>
+
+<h3 id="agent-lg-prompts">3.6 SYSTEM_PROMPT 与 VERIFY_SYSTEM</h3>
+
+<p><strong>SYSTEM_PROMPT（约 200 行）</strong>：Agent 的核心行为定义，包含：</p>
+<ul>
+  <li>角色定位：企业级数据查询智能体</li>
+  <li>四大行为准则：精确取数优先 → 逐行报告 → 不编造数据 → 图表驱动</li>
+  <li>工具选择决策树：data-query vs free_query vs web-search</li>
+  <li>Plan JSON 生成规范：指标、维度、过滤、排序、时间宏</li>
+  <li>Anti-patterns 反面示例：禁止编造、禁止空口写报告、禁止心算指标</li>
+</ul>
+
+<p><strong>VERIFY_SYSTEM（约 50 行）</strong>：验证节点的独立 System Prompt，要求 LLM 以裁判角色判定：</p>
+<ul>
+  <li>数据是否充分回答了用户问题？</li>
+  <li>是否需要调整维度/指标/时间范围？</li>
+  <li>是否需要补充查询？</li>
+</ul>
+
+<h3 id="agent-lg-tools">3.7 工具集定义</h3>
+
+<p>通过 <code>_PARAM_SCHEMAS</code> 字典集中管理 8 个工具的 JSON Schema：</p>
+
+<table>
+  <tr><th>工具名</th><th>函数</th><th>说明</th></tr>
+  <tr><td><code>query_data</code></td><td>data_query.query_data</td><td>语义层受控查询（主工具）</td></tr>
+  <tr><td><code>free_query</code></td><td>data_query.free_query</td><td>原始 SQL（需确认门）</td></tr>
+  <tr><td><code>explore_schema</code></td><td>data_query.explore_schema</td><td>探索库表结构</td></tr>
+  <tr><td><code>table_stats</code></td><td>data_query.table_stats</td><td>表统计速查</td></tr>
+  <tr><td><code>inspect_result</code></td><td>data_query.inspect_result</td><td>复用已有结果</td></tr>
+  <tr><td><code>web_search</code></td><td>web_search.web_search</td><td>公网检索</td></tr>
+  <tr><td><code>fetch_url</code></td><td>web_search.fetch_url</td><td>抓取网页正文</td></tr>
+  <tr><td><code>export_csv</code></td><td>export_csv.export_csv</td><td>导出 CSV</td></tr>
+</table>
+
+<p>辅助函数：</p>
+<ul>
+  <li><code>_patch_tool_schemas(tools, ctx)</code>：向 schema description 中注入当前用户区域权限信息</li>
+  <li><code>_sanitize_tool_args(name, args)</code>：参数脱敏（截断过长 SQL、脱敏密码）</li>
+  <li><code>_human_tool_label(name, args)</code>：生成人类可读的工具调用标签</li>
+  <li><code>_compress_tool_result(name, result, max_len=2000)</code>：工具结果压缩，防止 LLM 上下文窗口溢出</li>
+</ul>
+
+<h3 id="agent-lg-agentnode">3.8 agent_node — LLM 流式决策节点</h3>
+
+<pre><code>async def agent_node(state: AgentState, config: RunnableConfig) -> dict:
+    """核心推理节点：
+    1. 构建消息列表（含系统提示 + 历史 + 技能上下文）
+    2. 调用 LLM 流式推理
+    3. 检测 tool_calls 或直接回复
+    4. 若触发 confirm → 设置 confirm_payload
+    5. 若过早拒答 → 引导重试
+    """
+    llm = _build_chat_model(state["mode"])  # deepseek-chat 或 deepseek-reasoner
+    tools = _get_tools()
+    llm_with_tools = llm.bind_tools(tools)
+    # 消息构建...
+    response = await llm_with_tools.ainvoke(messages, config)
+    # 检测确认门...
+    return {"messages": [response], ...}</code></pre>
+
+<p><strong>过早拒答检测</strong>（<code>_is_premature_refusal</code>）：当 LLM 直接回复『我无法回答/我没有数据/请提供更多信息』但系统实际具备该能力时，自动追加引导 Prompt 重试一次。</p>
+
+<h3 id="agent-lg-skillnode">3.9 skill_node — 工具执行节点</h3>
+
+<pre><code>async def skill_node(state: AgentState, config: RunnableConfig) -> dict:
+    """工具执行节点：
+    1. 从 messages 中提取最新的 tool_calls
+    2. 按工具分组（并行组 vs 串行组）
+    3. 加载对应技能（skill_runtime.load_skill）
+    4. 注入 _ctx（user_regions、sid、artifact_results）
+    5. 执行工具函数
+    6. 结果压缩后包装为 ToolMessage 返回
+    """</code></pre>
+
+<p><strong>并行/串行分组策略</strong>：</p>
+<ul>
+  <li><strong>并行</strong>：多个 <code>query_data</code> + <code>web_search</code> 可同时执行（无依赖）</li>
+  <li><strong>串行</strong>：<code>explore_schema</code> → <code>query_data</code>（需要先探索结构后查询）</li>
+</ul>
+
+<h3 id="agent-lg-verifynode">3.10 verify_node — 数据充分性验证</h3>
+
+<pre><code>async def verify_node(state: AgentState, config: RunnableConfig) -> dict:
+    """验证节点：
+    1. 收集最近的查询结果摘要
+    2. 构建验证窗口（当前轮 + 上轮工具结果）
+    3. 调用 LLM（VERIFY_SYSTEM）判定数据充分性
+    4. 返回 verdict: "pass" | "replan"
+    5. 达 VERIFY_MAX_ROUNDS 上限时强制通过
+    """</code></pre>
+
+<p><strong>验证窗口构建</strong>（<code>_build_verify_window</code>）：取最近 2 轮的 user+assistant+tool 消息，拼接为验证上下文，附带当前查询结果的 columns、row_count、time_range 等摘要。</p>
+
+<h3 id="agent-lg-route">3.11 路由逻辑</h3>
+
+<pre><code>def route_after_agent(state: AgentState) -> str:
+    """agent_node 后的路由：
+    - 有 tool_calls → skill_node
+    - 无 tool_calls → __end__
+    - 有 confirm_payload 且未确认 → __end__（等待用户确认）
+    """
+
+def route_after_verify(state: AgentState) -> str:
+    """verify_node 后的路由：
+    - "pass" → __end__
+    - "replan" → agent_node（重规划）
+    - verify_count >= MAX → __end__（强制终止）
+    """</code></pre>
+
+<h3 id="agent-lg-stream">3.12 run_agent_stream — 流式主入口</h3>
+
+<pre><code>async def run_agent_stream(
+    messages: list,
+    mode: str = "default",
+    sid: str = "",
+    user_regions: list[str] | None = None,
+    auto_approve: bool = False,
+) -> AsyncGenerator[dict, None]:
+    """流式入口：
+    1. 初始化/恢复 State（thread_id = sid）
+    2. 检查 Plan 缓存
+    3. 若有缓存 Plan → 跳过 agent_node，直接注入 skill_node
+    4. 流式遍历 LangGraph astream_events
+    5. 解析各类事件并 yield：
+       - on_chat_model_stream → thinking 事件（token 级流式）
+       - on_tool_start → tool_start 事件
+       - on_tool_end → tool_end 事件
+       - verify verdict → replan 事件
+       - final → reply / report / chart / kpi 事件
+    """</code></pre>
+
+<p><strong>SSE 事件类型一览</strong>：</p>
+<table>
+  <tr><th>事件类型</th><th>触发时机</th><th>前端行为</th></tr>
+  <tr><td><code>thinking</code></td><td>LLM 逐 token 输出</td><td>折叠思路面板</td></tr>
+  <tr><td><code>tool_start</code></td><td>工具调用开始</td><td>进度指示器</td></tr>
+  <tr><td><code>tool_end</code></td><td>工具调用结束</td><td>展示工具结果摘要</td></tr>
+  <tr><td><code>replan</code></td><td>验证不通过重新规划</td><td>状态栏更新</td></tr>
+  <tr><td><code>kpi</code></td><td>单行指标数据</td><td>KPI 卡片渲染</td></tr>
+  <tr><td><code>chart</code></td><td>多行图表数据</td><td>Vega-Lite 图表渲染</td></tr>
+  <tr><td><code>report</code></td><td>结构化报告</td><td>右侧报告面板</td></tr>
+  <tr><td><code>reply</code></td><td>最终文本回复</td><td>Markdown 气泡</td></tr>
+  <tr><td><code>final</code></td><td>会话结束</td><td>停止加载动画</td></tr>
+</table>
+
+<div class="block success">
+  <strong>✅ 设计亮点</strong>：<code>_trim_agent_messages</code> 在每轮 agent_node 前裁剪消息历史（保留最近 20 条 + System Prompt + 技能上下文），防止上下文窗口溢出同时保留关键信息。
+</div>
+
+<h2 id="server">四、server.py — Web 服务层（906 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：FastAPI 应用入口，提供多轮对话 SSE 接口、MySQL 会话持久化、Bearer Token 鉴权、上下文压缩、前端静态资源挂载。
+</div>
+
+<h3 id="server-auth">4.1 登录鉴权</h3>
+
+<pre><code># .env 配置
+AUTH_USER = os.environ.get("AUTH_USER", "admin")
+AUTH_PASS_HASH = os.environ.get("AUTH_PASS_HASH", "")  # bcrypt hash
+
+@app.post("/api/login")
+async def login(request: Request):
+    body = await request.json()
+    user, pwd = body.get("username"), body.get("password")
+    if user != AUTH_USER or not bcrypt.checkpw(pwd.encode(), AUTH_PASS_HASH.encode()):
+        raise HTTPException(401, "Invalid credentials")
+    token = jwt.encode({"sub": user, "exp": datetime.utcnow() + timedelta(hours=24)}, JWT_SECRET)
+    return {"token": token, "user": user}</code></pre>
+
+<p>所有 /api/ 接口通过 <code>Depends(get_current_user)</code> 依赖注入校验 Bearer Token。JWT 24 小时过期。</p>
+
+<h3 id="server-session">4.2 会话持久化（MySQL）</h3>
+
+<p>两张核心表：</p>
+
+<pre><code>-- sessions 表：会话元数据
+CREATE TABLE sessions (
+    sid VARCHAR(64) PRIMARY KEY,
+    user VARCHAR(64),
+    mode VARCHAR(32) DEFAULT 'default',
+    user_regions TEXT,          -- JSON array
+    message_count INT DEFAULT 0,
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP
+);
+
+-- messages 表：消息记录
+CREATE TABLE messages (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    sid VARCHAR(64),           -- 关联 sessions.sid
+    role VARCHAR(16),          -- user / assistant / tool / system
+    content TEXT,
+    tool_calls TEXT,            -- JSON
+    artifact_ref VARCHAR(128),
+    created_at TIMESTAMP,
+    INDEX idx_sid (sid)
+);</code></pre>
+
+<p><strong>上下文压缩</strong>（<code>_compress_context</code>）：消息数量超过阈值时，使用 LLM 对历史对话做摘要压缩，保留核心事实和关键决策，丢弃冗余细节。</p>
+
+<h3 id="server-sse">4.3 SSE 流式聊天接口</h3>
+
+<pre><code>@app.post("/api/chat")
+async def chat(request: Request, current_user: str = Depends(get_current_user)):
+    body = await request.json()
+    sid = body.get("sid", str(uuid.uuid4()))
+    user_msg = body.get("message", "")
+    mode = body.get("mode", "default")
+    
+    # 1. 从 MySQL 加载历史消息
+    hist = load_history(sid)
+    
+    # 2. 上下文压缩（如需要）
+    # 3. 注入区域权限
+    user_regions = resolve_regions(current_user)
+    
+    # 4. 调用 run_agent_stream 生成器
+    async def event_stream():
+        async for event in run_agent_stream(...):
+            yield f"data: {json.dumps(event)}\n\n"
+        # 5. 持久化到 MySQL
+        save_message(sid, role="user", content=user_msg)
+        save_message(sid, role="assistant", content=final_answer)
+        yield "data: {\"type\":\"final\"}\n\n"
+    
+    return StreamingResponse(event_stream(), media_type="text/event-stream")</code></pre>
+
+<div class="block success">
+  <strong>✅ 设计亮点</strong>：SSE 流式设计确保前端在 Agent 推理过程中就能看到实时进度（thinking token、工具执行状态），大幅提升用户体验。
+</div>
+
+<h2 id="nlsql">五、nlsql.py — 语义层核心（1037 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：将 LLM 生成的 Plan JSON 编译为安全 SQL，执行五重守门校验，管理 artifact 留存和双期对比。是整个系统安全性的根基。
+</div>
+
+<h3 id="nlsql-plan">5.1 Plan JSON 白名单校验</h3>
+
+<pre><code>def validate_plan(plan: dict, semantic: dict) -> tuple[bool, str]:
+    """Plan JSON 白名单校验：
+    1. metric 必须在 semantic["metrics"] 中定义
+    2. dimension 必须在 semantic["dimensions"] 中定义
+    3. filter.field 必须在 semantic["filter_fields"][datasource] 中定义
+    4. filter.op 必须在对应字段的 ops 白名单内
+    5. datasource 必须在 semantic["datasources"] 中
+    6. custom_metrics 的 formula 只允许已定义指标名 + 算术运算符
+    """</code></pre>
+
+<p>白名单校验彻底杜绝了 LLM 幻觉导致的危险 SQL（如查不存在的列、虚构 JOIN 表）。</p>
+
+<h3 id="nlsql-sql">5.2 SQL 编译</h3>
+
+<pre><code>def compile_sql(plan: dict, semantic: dict, user_regions: list[str]) -> str:
+    """Plan JSON → 参数化 SQL：
+    1. 查 semantics 获取 metric SQL 片段和 dimension column
+    2. 构建 SELECT / FROM / JOIN / WHERE / GROUP BY / ORDER BY / LIMIT
+    3. 区域权限下推：WHERE c.region IN ('华东', '华南')
+    4. 时间宏展开：'last_month' → '2026-11-01' ~ '2026-11-30'
+    5. filter 条件拼接
+    6. 返回完整 SQL 字符串
+    """</code></pre>
+
+<h3 id="nlsql-guard">5.3 五重守门（Five-Layer Guard）</h3>
+
+<ol>
+  <li><strong>Plan 白名单校验</strong>：指标/维度/过滤字段必须在语义层注册</li>
+  <li><strong>SQL 语法校验</strong>：EXPLAIN 预检（<code>EXPLAIN FORMAT=JSON ...</code>），失败则拒绝执行</li>
+  <li><strong>只读强制</strong>：正则匹配禁止 INSERT/UPDATE/DELETE/DROP/ALTER/TRUNCATE/CREATE</li>
+  <li><strong>资源限制</strong>：<code>SET SESSION max_execution_time = 30000</code>（30 秒超时）</li>
+  <li><strong>结果脱敏</strong>：按 <code>semantic["sensitive_columns"]</code> 对敏感列做 <code>***</code> 遮盖</li>
+</ol>
+
+<h3 id="nlsql-compare">5.4 同环比（Compare）</h3>
+
+<pre><code>def execute_compare(plan: dict, semantic: dict, user_regions: list[str]) -> dict:
+    """双期对比执行：
+    1. 从 plan.compare 解析两期（current / previous）
+    2. 分别编译并执行两期 SQL
+    3. 对齐维度后计算 growth_pct = (current - previous) / previous
+    4. 返回 {current, previous, growth_pct, periods}
+    """</code></pre>
+
+<p>支持四种对比模式：</p>
+<ul>
+  <li><code>"mom"</code>：环比（本月 vs 上月）</li>
+  <li><code>"yoy"</code>：同比（今年 vs 去年同月）</li>
+  <li>自定义双 date_range</li>
+  <li>自定义双 time_macro</li>
+</ul>
+
+<h2 id="skill-rt">六、skill_runtime.py — 技能运行时（276 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：管理 7 个业务技能的加载、执行和记忆。实现三层渐进披露 + MySQL 技能记忆表。
+</div>
+
+<h3 id="skill-rt-disclosure">6.1 三层渐进披露</h3>
+
+<pre><code>def load_skill(name: str, level: str = "full", _ctx: dict | None = None) -> dict:
+    """三层渐进披露：
+    level="summary"   → 仅返回 name + description（首次路由用）
+    level="params"    → + 参数契约（工具 schema 构建用）
+    level="full"      → + 完整 SOP + Few-shot + 输出约束（执行时用）
+    """</code></pre>
+
+<ul>
+  <li><strong>Summary 层</strong>（~100 tokens）：Agent 决策时用，只需知道技能能做什么</li>
+  <li><strong>Params 层</strong>（~300 tokens）：生成 tool_call 时用，需知道参数名/类型/约束</li>
+  <li><strong>Full 层</strong>（~2000+ tokens）：执行时用，含 SOP、范例、Anti-patterns、输出约束</li>
+</ul>
+
+<div class="block success">
+  <strong>✅ 设计亮点</strong>：三层披露大幅节省 LLM 上下文窗口。Agent 决策时只需 summary，只有确定使用某技能后才加载 full，避免了 7 个完整 SKILL.md 同时占满窗口的问题。
+</div>
+
+<h3 id="skill-rt-memory">6.2 技能记忆</h3>
+
+<p>MySQL <code>skill_memory</code> 表存储跨会话的技能使用经验：</p>
+
+<pre><code>CREATE TABLE skill_memory (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    skill_name VARCHAR(64),
+    memory_type VARCHAR(32),     -- "success" / "failure" / "tip"
+    context TEXT,                -- 触发场景
+    content TEXT,                -- 经验内容
+    created_at TIMESTAMP
+);</code></pre>
+
+<p><strong>当前状态</strong>：<code>memory_context</code> 返回空字符串，记忆注入逻辑被注释。说明该功能为设计预留，尚未在生产中启用。</p>
+
+<h2 id="sync-semantic">七、sync_semantic.py — 语义层同步（853 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：感知数据库结构变化（新增表/列），调用 LLM 自动分类为 dimension/metric/filter_field/skip，生成 YAML 提议，人工确认后合入 semantic_v1.yaml。
+</div>
+
+<p><strong>核心流程</strong>：</p>
+<ol>
+  <li><strong>第一步（只读同步）</strong>：扫描 information_schema 获取所有库表列 → 与 schema_snapshot.json 比较 → 发现差异 → 调用 LLM 对新列分类 → 生成 proposals/时间戳.yaml（不修改 semantic_v1.yaml）</li>
+  <li><strong>第二步（--apply 合入）</strong>：校验提议（白名单/去重/表存在）→ 合并到 semantic_v1.yaml → 生成 plan_schema.md → 刷新快照 → 写审计日志</li>
+  <li><strong>回滚（--rollback）</strong>：从 semantic/backup/ 恢复到任意历史版本</li>
+</ol>
+
+<p><strong>关键设计</strong>：</p>
+<ul>
+  <li>快照文件 <code>semantic/schema_snapshot.json</code>：记录上次同步时的完整库表结构</li>
+  <li>备份保留最近 20 份，审计日志 <code>semantic/audit.log</code> 记录每次变更</li>
+  <li>LLM 分类 Prompt：要求对每个新列输出 YAML 片段（name/aliases/sql/type/is_time/ops 等）</li>
+  <li>支持 HTTP API 元数据源（企业数据治理平台），替代直连数据库的方式</li>
+</ul>
+
+<h2 id="datasvc">八、datasvc.py — 数据服务（157 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：轻量 FastAPI 服务，暴露 /q/plan、/q/sql、/q/schema、/q/stats、/q/artifact/{ref} 五个接口，内部委托 nlsql 执行。
+</div>
+
+<pre><code>@app.post("/q/plan")
+async def query_plan(req: PlanRequest):
+    plan = json.loads(req.plan_json)
+    result = nlsql.execute_plan(plan, req.user_regions, draw=req.draw)
+    return result
+
+@app.post("/q/sql")
+async def query_sql(req: SQLRequest):
+    result = nlsql.execute_readonly(req.sql, req.params_json, req.user_regions)
+    return result</code></pre>
+
+<p>所有接口返回统一 JSON 格式：<code>{"ok": True, "columns": [...], "rows": [...], "row_count": N, "artifact_ref": "..."}</code></p>
+
+<h2 id="dbapi">九、dbapi.py — 数据库浏览器（184 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：为 web/dbviewer.html 前端页面提供 RESTful API，支持浏览 BOM 系统、MDM 主数据平台、SAP 模拟三组业务数据。
+</div>
+
+<p><strong>接口清单</strong>：</p>
+<table>
+  <tr><th>路径</th><th>功能</th><th>参数</th></tr>
+  <tr><td><code>/api/bom/boms</code></td><td>BOM 列表</td><td>-</td></tr>
+  <tr><td><code>/api/bom/boms/{bom_code}</code></td><td>BOM 物料明细</td><td>bom_code</td></tr>
+  <tr><td><code>/api/bom/where-used</code></td><td>物料反查</td><td>material_code</td></tr>
+  <tr><td><code>/api/mdm/materials</code></td><td>物料主数据</td><td>keyword（可选）</td></tr>
+  <tr><td><code>/api/mdm/suppliers</code></td><td>供应商主数据</td><td>keyword（可选）</td></tr>
+  <tr><td><code>/api/mdm/customers</code></td><td>客户主数据</td><td>keyword（可选）</td></tr>
+  <tr><td><code>/api/sap/purchase-orders</code></td><td>采购订单</td><td>start_date, end_date, limit</td></tr>
+  <tr><td><code>/api/sap/sales-orders</code></td><td>销售订单</td><td>start_date, end_date, limit</td></tr>
+  <tr><td><code>/api/sap/inventory</code></td><td>库存</td><td>-</td></tr>
+  <tr><td><code>/api/sap/sales/daily</code></td><td>按日销售汇总</td><td>start_date, end_date</td></tr>
+  <tr><td><code>/api/sap/sales/by-material</code></td><td>按物料销售汇总</td><td>start_date, end_date</td></tr>
+  <tr><td><code>/api/sap/purchase/by-supplier</code></td><td>按供应商采购汇总</td><td>start_date, end_date</td></tr>
+</table>
+
+<p>所有 SQL 均为硬编码只读查询，无 SQL 注入风险。</p>
+
+<h2 id="cli">十、cli.py — 命令行接口（329 行）</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：交互式 REPL + 单轮执行模式的 CLI 入口，支持斜杠命令、确认门、KPI 面板和 Rich 表格渲染。
+</div>
+
+<p><strong>核心功能</strong>：</p>
+<ul>
+  <li><strong>REPL 模式</strong>：<code>python cli.py</code>，持续交互直到 <code>/exit</code></li>
+  <li><strong>单轮模式</strong>：<code>python cli.py "各区域销售额对比"</code></li>
+  <li><strong>确认门</strong>：SQL/plan_json 执行前提示用户确认，<code>/auto</code> 自动放行</li>
+  <li><strong>检查点回放</strong>：<code>/history</code> 调用 <code>agent_lg.list_state_history</code> 展示 checkpoint 时间线</li>
+  <li><strong>斜杠命令</strong>：<code>/mode</code>、<code>/regions</code>、<code>/auto</code>、<code>/thinking</code>、<code>/history</code>、<code>/new</code>、<code>/exit</code></li>
+</ul>
+
+<pre><code>async def _run_turn(messages, mode, sid, user_regions, auto_approve, show_thinking):
+    async for event in run_agent_stream(...):
+        if event["type"] == "thinking":
+            if show_thinking: print(event["text"], end="", flush=True)
+        elif event["type"] == "tool_start":
+            print(f"\n🔧 {event['label']}...", end="", flush=True)
+        elif event["type"] == "tool_end":
+            print(f" ✅", flush=True)
+        elif event["type"] == "kpi":
+            _print_kpi(event["kpi"])
+        elif event["type"] == "reply":
+            print(f"\n🤖 {event['text']}\n")</code></pre>
+
+<h2 id="skills">十一、技能详解</h2>
+
+<div class="block info">
+  <strong>技能体系</strong>：7 个技能覆盖了从数据查询到报告生成的全业务链路。每个技能由 SKILL.md（SOP + 参数契约 + Few-shot + 输出约束）和 scripts/*.py（可执行代码）组成，通过 skill_runtime.py 统一加载执行。
+</div>
+
+<h3 id="skill-dq">11.1 data-query（数据查询）</h3>
+
+<p><strong>脚本</strong>：<code>skills/data-query/scripts/data_query.py</code></p>
+<p><strong>核心函数</strong>：</p>
+<ul>
+  <li><code>query_data(plan_json, draw, chart_type, _ctx)</code>：语义层受控查询，Plan JSON → datasvc /q/plan</li>
+  <li><code>explore_schema(database, table)</code>：探索库表结构</li>
+  <li><code>free_query(sql, params_json, draw, chart_type, _ctx)</code>：原始 SQL（受限用户拒绝）</li>
+  <li><code>table_stats(database, table)</code>：表行数/时间范围/维度基数</li>
+  <li><code>inspect_result(artifact_ref, offset, limit, filter_col, filter_val, _ctx)</code>：复用已有结果，分页/按列筛选</li>
+</ul>
+
+<p><strong>区域权限注入</strong>：<code>_ctx_fields(ctx)</code> 将 agent 运行时注入的 <code>user_regions</code> 原样传递给 datasvc，LLM 无法伪造此参数（不在 tool schema 中暴露）。</p>
+
+<div class="block warn">
+  <strong>⚠️ 安全关键</strong>：<code>_ctx</code> 参数不在 LLM 可用的工具 schema 中，由 skill_runtime 在执行时自动注入。这意味着即使 LLM 产生幻觉想跨区域查询，datasvc 也会强制下推正确的区域 WHERE 条件。
+</div>
+
+<h3 id="skill-rp">11.2 report-summary（结构化报告）</h3>
+
+<p><strong>脚本</strong>：<code>skills/report-summary/scripts/report_summary.py</code></p>
+<p>生成五要素结构化报告：</p>
+<ul>
+  <li><code>conclusion</code>：核心结论（1-2 句）</li>
+  <li><code>findings</code>：关键发现（3-5 条，含数值）</li>
+  <li><code>evidence</code>：数据证据（3-5 条，可复核）</li>
+  <li><code>risks</code>：风险与局限（1-3 条）</li>
+  <li><code>suggestions</code>：行动建议（2-4 条）</li>
+</ul>
+
+<p><code>publish_report(...)</code> 将报告推送到前端右侧画布的专用报告视图，随会话 MySQL 持久化。</p>
+
+<h3 id="skill-fa">11.3 file-analysis（文件分析）</h3>
+
+<p><strong>脚本</strong>：<code>skills/file-analysis/scripts/file_analysis.py</code></p>
+<p>支持两种附件类型：</p>
+<ul>
+  <li><strong>表格类（CSV/Excel）</strong>：上传时已自动解析分配 artifact_ref，直接用 inspect_result 查看 + data-analysis 归因</li>
+  <li><strong>文档类（PDF/Word/TXT/MD）</strong>：分块读取（短文档全读，长文档先看开头再关键词检索）</li>
+</ul>
+
+<p>核心函数：<code>read_document(file_id, start_chunk, limit)</code>、<code>search_document(file_id, query, top_k)</code></p>
+
+<h3 id="skill-ws">11.4 web-search（公网检索）</h3>
+
+<p><strong>脚本</strong>：<code>skills/web-search/scripts/web_search.py</code></p>
+<p><strong>搜索链路</strong>：API 优先（Tavily → Serper）→ 降级 cn.bing.com（HTML 正则解析）</p>
+
+<p><strong>SSRF 护栏</strong>（<code>validate_public_url</code>）：</p>
+<ul>
+  <li>仅允许 http/https 协议</li>
+  <li>拦截所有私网 IP（10.x、172.16-31.x、192.168.x、127.x、169.254.x 等）</li>
+  <li>拦截 localhost、.local、.internal 域名</li>
+  <li>DNS 解析后二次校验 IP 是否为公网</li>
+  <li>重定向目标也做相同校验</li>
+</ul>
+
+<p><strong>反爬识别</strong>：<code>_is_bot_blocked(text)</code> 正则匹配常见人机验证页面特征（Trip.com Verification、Access Denied、请完成安全验证 等）。</p>
+
+<h3 id="skill-ec">11.5 export-csv（数据导出）</h3>
+
+<p><strong>脚本</strong>：<code>skills/export-csv/scripts/export_csv.py</code></p>
+<p>优先复用已有 artifact_ref 零重查导出，也支持 plan_json 或 SQL。返回 <code>download_url</code>（如 <code>/api/exports/华东各物料销售额.csv</code>）、<code>row_count</code>、<code>columns</code>。显式触发门槛：仅当用户明确提出『导出/下载/保存』时才可调用。</p>
+
+<h3 id="skill-ch">11.6 chart（高级定制图表）</h3>
+
+<p><strong>脚本</strong>：<code>skills/chart/scripts/vega_spec.py</code></p>
+<p>基于 Vega-Lite 声明式图表规范，提供 7 套生产模板：</p>
+<ol>
+  <li>排序水平柱状图（Top N 排名）</li>
+  <li>带面积渐变的趋势折线图（按日/周/月走势）</li>
+  <li>双轴柱折组合图（不同量纲双指标）</li>
+  <li>二维热力矩阵图（区域 × 渠道交叉）</li>
+  <li>分面对比图（按区域拆分各物料）</li>
+  <li>双指标相关性散点图</li>
+  <li>带均值参考线的达标对比图</li>
+</ol>
+
+<p><strong>核心铁律</strong>：严禁写 <code>data</code> 字段，数据全部由 <code>validate_inject(spec_json, artifact_ref)</code> 自动注入。</p>
+
+<h3 id="skill-da">11.7 data-analysis（深度分析）</h3>
+
+<p><strong>脚本</strong>：<code>skills/data-analysis/scripts/data_analysis.py</code></p>
+<p>基于已查询结果的确定性 Python 统计计算：</p>
+<ul>
+  <li><code>analyze_distribution(artifact_ref, value_col, dim_col, top_n)</code>：集中度（Top 20% 占比、帕累托二八分析）+ 异常值检测（IQR + Z-score）</li>
+  <li><code>analyze_variance(current_ref, previous_ref, dim_col, value_col, top_n)</code>：涨跌贡献度拆解（delta + contribution_pct）</li>
+  <li><code>analyze_price_volume(...)</code>：量价双因素闭合拆解（区分量变影响 vs 价变影响）</li>
+  <li><code>analyze_trend_correlation(...)</code>：时序线性回归斜率/R² + Pearson 相关系数 + 3 期外推预测</li>
+  <li><code>analyze_mix_shift(...)</code>：两期结构占比变动分析（百分点 pp 变动）</li>
+</ul>
+
+<div class="block success">
+  <strong>✅ 设计亮点</strong>：所有统计计算均为确定性 Python 代码，彻底杜绝 LLM 心算偏差。归因 SOP 流程标准：定性总量 → 拆解主维度 → 代码归因+异常扫描 → 按影响排序输出。
+</div>
+
+<h2 id="semantic-yaml">十二、semantic_v1.yaml — 语义层配置</h2>
+
+<div class="block info">
+  <strong>文件职责</strong>：业务指标的唯一定义源（Single Source of Truth），LLM 生成 SQL 的唯一合法参照。
+</div>
+
+<p><strong>结构分解</strong>：</p>
+
+<pre><code>version: "1.0.2"                    # 语义版本，Plan 缓存失效依据
+
+datasources:                         # 数据源别名
+  sales: "sap_mock"
+  purchase: "sap_mock"
+  inventory: "sap_mock"
+
+metrics:                             # 指标定义（6 个）
+  sales_amount:                      # 销售额
+    name: 销售额
+    aliases: [销售金额, 营收, GMV]
+    sql: "SUM(so.amount)"
+    table: "sap_sales_orders so"
+    datasource: sales
+  # ... sales_orders, sales_qty, purchase_amount, purchase_orders, inventory_qty
+
+dimensions:                          # 维度定义（12 个）
+  customer_region:                   # 客户区域
+    column: "c.region"
+    join: "JOIN mdm_platform.md_customers c ON so.customer_code = c.customer_code"
+    applies_to: [sales]              # 仅适用于 sales 数据源
+  material:                          # 物料（跨数据源）
+    column:
+      sales: "so.material_name"
+      purchase: "po.material_name"
+      inventory: "inv.material_name"
+    applies_to: [sales, purchase, inventory]
+  # ... order_date, order_month, order_week, channel, supplier, warehouse
+
+time_macros:                         # 时间宏（9 个）
+  last_month: "macro:last_month"
+  this_month: "macro:this_month"
+  # ... last_7_days, last_30_days, all, this_quarter, last_quarter 等
+
+filter_fields:                       # 过滤字段白名单
+  sales:
+    customer_region: {column: "c.region", ops: ["=", "IN"]}
+    material: {column: "so.material_name", ops: ["=", "IN", "LIKE"]}
+  # ...
+
+sensitive_columns: []               # 敏感列脱敏（当前为空）</code></pre>
+
+<div class="block success">
+  <strong>✅ 安全设计</strong>：语义层是完全声明式的。Agent 只能使用已注册的指标和维度组合，无法产生任意 SQL。filter_fields 的 ops 白名单限制了可用操作符（如 LIKE 只在 material 上允许），杜绝全表模糊扫描。
+</div>
+
+<h2 id="deploy">十三、部署运维要点</h2>
+
+<div class="block info">
+  <strong>当前部署状态</strong>：项目运行于 Lighthouse 实例 lhins-6q6bvtc7（139.199.90.54），Python 3.14.4，复用旧 lg 项目 venv。
+</div>
+
+<h3>13.1 三服务架构</h3>
+
+<table>
+  <tr><th>服务</th><th>端口</th><th>启动命令</th><th>职责</th></tr>
+  <tr><td>主 FastAPI</td><td>8007</td><td><code>uvicorn server:app --host 0.0.0.0 --port 8007</code></td><td>Web 界面 + SSE 聊天</td></tr>
+  <tr><td>dbapi</td><td>8004</td><td><code>python dbapi.py</code></td><td>数据库浏览器</td></tr>
+  <tr><td>datasvc</td><td>8005</td><td><code>uvicorn datasvc:app --host 0.0.0.0 --port 8005</code></td><td>数据查询服务</td></tr>
+</table>
+
+<h3>13.2 关键环境变量</h3>
+
+<table>
+  <tr><th>变量</th><th>用途</th></tr>
+  <tr><td><code>DEEPSEEK_API_KEY</code></td><td>DeepSeek API 密钥</td></tr>
+  <tr><td><code>DB_HOST/PORT/USER/PASSWORD/NAME</code></td><td>MySQL 连接</td></tr>
+  <tr><td><code>AUTH_USER / AUTH_PASS_HASH</code></td><td>Web 登录凭证</td></tr>
+  <tr><td><code>LANGGRAPH_STORE</code></td><td>Checkpointer 类型（memory/sqlite）</td></tr>
+  <tr><td><code>TAVILY_API_KEY / SERPER_API_KEY</code></td><td>搜索 API（可选）</td></tr>
+  <tr><td><code>SCHEMA_SYNC_MODE</code></td><td>语义层同步模式（db/api）</td></tr>
+</table>
+
+<h3>13.3 已修复的关键问题</h3>
+
+<ul>
+  <li><strong>index.html TDZ 错误</strong>：<code>applyTheme(...)</code> 在 <code>canvasPane</code> 声明前被调用，修复为延后至脚本末尾</li>
+  <li><strong>asyncio 导入缺失</strong>：<code>web_search.py</code> 中补回 <code>import asyncio</code></li>
+  <li><strong>dbapi.py 缺失</strong>：从旧项目恢复</li>
+</ul>
+
+<h2 id="summary">十四、设计总结</h2>
+
+<div class="block success">
+  <strong>🏆 Agent Pipeline 的核心设计理念</strong>
+</div>
+
+<h3>安全第一，层层设防</h3>
+<p>从语义层白名单 → EXPLAIN 预检 → 只读强制 → 执行超时 → 结果脱敏的五重守门，到区域权限的 _ctx 隐式注入（LLM 不可见不可伪造），安全贯穿全链路。</p>
+
+<h3>确定性优于概率性</h3>
+<p>Plan JSON 白名单、确定性 Python 统计脚本、同环比代码计算——所有关键计算都走确定性代码路径，LLM 只负责意图理解和高层规划。</p>
+
+<h3>渐进式信息加载</h3>
+<p>技能三层披露、消息裁剪、Plan 缓存——在每个层面都精细控制 LLM 上下文窗口，既保证信息充分又不浪费 token。</p>
+
+<h3>流式体验优先</h3>
+<p>从 LLM token 级流式 thought，到工具执行状态的实时推送，再到 SSE 事件驱动的图表渲染，用户始终能感知到系统进度。</p>
+
+<h3>可运维性内置</h3>
+<p>语义层版本化 + 自动同步（AI 提议 + 人工确认）、Checkpointer 断点续传、MySQL 会话持久化、审计日志——运维友好的设计让系统可持续演进。</p>
+
+<hr style="margin:48px 0 16px;border-color:var(--border)">
+
+<p style="color:var(--text-secondary);font-size:13px;">
+  📄 本文档基于 <a href="https://github.com/txl323/agent-pipeline">txl323/agent-pipeline</a> 仓库提交 <code>3a6c348</code> 生成<br>
+  🖥️ 当前部署：<a href="http://139.199.90.54:8007">http://139.199.90.54:8007</a><br>
+  ⏰ 生成时间：2026-12-01 10:06 CST
+</p>
+
+</main>
+</body>
+</html>

@@ -520,6 +520,14 @@ def index() -> FileResponse:
     return FileResponse(path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 
+@app.get("/agent-pipeline-learn.html")
+def learn_doc() -> FileResponse:
+    path = os.path.join(BASE_DIR, "web", "agent-pipeline-learn.html")
+    if not os.path.exists(path):
+        raise HTTPException(404, "学习文档不存在")
+    return FileResponse(path, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
 @app.get("/api/semantic/labels", dependencies=[Depends(_require_auth)])
 def get_semantic_labels() -> dict:
     """返回语义层字段中文名映射（仅含展示标签，绝不暴露任何物理库表与 SQL）。"""
