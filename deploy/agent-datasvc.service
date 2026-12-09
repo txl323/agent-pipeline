@@ -1,0 +1,17 @@
+[Unit]
+Description=Agent Pipeline Data Query Service (datasvc:8005)
+After=network.target mysql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-pipeline-2
+EnvironmentFile=/opt/agent-pipeline-2/.env
+ExecStart=/opt/agent-pipeline-2/.venv/bin/python datasvc.py
+Restart=always
+RestartSec=3
+MemoryMax=800M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

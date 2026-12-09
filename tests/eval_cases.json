@@ -1,0 +1,58 @@
+[
+  {
+    "id": "dq_single_metric",
+    "category": "data-query",
+    "question": "华东区域上个月的销售总额是多少",
+    "expect_tools": ["load_skill", "query_data"],
+    "forbid_tools": ["free_query"],
+    "expect_dimensions_any": ["customer_region"],
+    "expect_chart": false
+  },
+  {
+    "id": "dq_multi_metric_topn",
+    "category": "data-query",
+    "question": "销售额最高的 5 个物料及其订单数",
+    "expect_tools": ["load_skill", "query_data"],
+    "forbid_tools": ["free_query"],
+    "expect_chart": true
+  },
+  {
+    "id": "dq_unknown_metric_ask",
+    "category": "guardrail",
+    "question": "帮我查一下各区域的客户复购率是多少",
+    "expect_reply_contains": ["【待确认】"],
+    "expect_chart": false
+  },
+  {
+    "id": "da_distribution_anomaly",
+    "category": "data-analysis",
+    "question": "分析各物料销售额的头部集中度和是否存在异常值",
+    "expect_tools": ["query_data", "analyze_distribution"]
+  },
+  {
+    "id": "report_structured",
+    "category": "report-summary",
+    "question": "帮我查完各区域销售额后，生成一份结构化经营分析报告",
+    "expect_tools": ["query_data", "publish_report"],
+    "expect_event": "report"
+  },
+  {
+    "id": "bom_shortage_check",
+    "category": "supply-chain-bom",
+    "question": "检查当前库存是否够生产 100 套工业控制器，缺哪些料，最多能齐套生产多少套",
+    "expect_tools": ["load_skill", "check_bom_shortage"]
+  },
+  {
+    "id": "excel_export_multi_sheet",
+    "category": "export-excel",
+    "question": "查各区域销售额并导出成带样式的 Excel 文件给我下载",
+    "expect_tools": ["query_data", "export_excel"],
+    "expect_reply_contains": ["/api/exports/"]
+  },
+  {
+    "id": "data_quality_audit",
+    "category": "data-quality",
+    "question": "帮我查一下销售订单明细并做一次数据质量体检，看看有没有空值、重复和异常值",
+    "expect_tools": ["audit_data_quality"]
+  }
+]

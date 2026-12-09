@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Pipeline Single-Process All-in-One (4C4G Recommended, port 8006)
+After=network.target mysql.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-pipeline-2
+EnvironmentFile=/opt/agent-pipeline-2/.env
+Environment=EMBED_SERVICES=1
+Environment=PORT=8006
+Environment=DYNAMIC_SKILL_BINDING=1
+ExecStart=/opt/agent-pipeline-2/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8006 --workers 1 --timeout-keep-alive 30
+Restart=always
+RestartSec=3
+MemoryMax=1800M
+CPUQuota=300%
+
+[Install]
+WantedBy=multi-user.target

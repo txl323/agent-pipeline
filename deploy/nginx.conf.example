@@ -1,0 +1,55 @@
+# Agent Pipeline Nginx 生产反向代理配置示例
+# 使用方式：复制到 /etc/nginx/conf.d/agent-pipeline.conf，替换 your-domain.example.com 后执行 nginx -t && nginx -s reload
+# 仅对外暴露 8006 网关；datasvc(8005) 与 dbapi(8004) 保持监听 127.0.0.1，不暴露公网。
+
+server {
+    listen 80;
+    server_name your-domain.example.com;
+
+    # 与后端 MAX_UPLOAD_MB=15 匹配，留一点表单开销余量
+    client_max_body_size 20m;
+
+    # 基础安全头
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+
+    # 1. SSE 流式对话接口：必须关闭缓冲并拉长读超时，配合后端 15s keepalive 心跳
+    location /api/chat {
+        proxy_pass http://127.0.0.1:8006;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding on;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # 2. WebSocket 对话接口
+    location /ws/chat {
+        proxy_pass http://127.0.0.1:8006;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 3600s;
+    }
+
+    # 3. 常规 API 与前端静态页
+    location / {
+        proxy_pass http://127.0.0.1:8006;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+}

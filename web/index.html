@@ -1,0 +1,2421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent Pipeline</title>
+<script src="/vendor/echarts.min.js"></script>
+<script src="/vendor/vega.min.js"></script>
+<script src="/vendor/vega-lite.min.js"></script>
+<script src="/vendor/vega-embed.min.js"></script>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="loginOverlay" style="display:none;position:fixed;inset:0;z-index:9999;background:var(--bg,#f4f5f9);align-items:center;justify-content:center;">
+  <div style="width:300px;padding:32px 28px;background:var(--panel,#fff);border:1px solid var(--border,#e5e7f0);border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.08);">
+    <div style="font-size:17px;font-weight:600;margin-bottom:18px;color:var(--text,#333);">Agent Pipeline 登录</div>
+    <input id="loginUser" placeholder="用户名" style="width:100%;box-sizing:border-box;padding:9px 12px;margin-bottom:10px;border:1px solid var(--border-2,#dcdce6);border-radius:8px;font-size:14px;">
+    <input id="loginPass" type="password" placeholder="密码" style="width:100%;box-sizing:border-box;padding:9px 12px;margin-bottom:14px;border:1px solid var(--border-2,#dcdce6);border-radius:8px;font-size:14px;">
+    <button id="loginBtn" style="width:100%;padding:9px 0;border:none;border-radius:8px;background:var(--primary,#5b6cff);color:#fff;font-size:14px;cursor:pointer;">登录</button>
+    <div id="loginErr" style="color:#d33;font-size:12px;margin-top:10px;min-height:16px;"></div>
+  </div>
+</div>
+<div id="semanticModal" role="dialog" aria-modal="true" aria-labelledby="semModalTitle">
+  <div class="sem-dialog" style="width:min(700px, 100%);">
+    <div class="sem-head">
+      <h3 id="semModalTitle">Agent Pipeline 设置</h3>
+      <button id="semanticCloseBtn" class="sem-close" title="关闭">✕</button>
+    </div>
+    <div class="sem-tabs">
+      <button class="sem-tab active" data-sem-tab="general">常规与语义层</button>
+      <button class="sem-tab" data-sem-tab="llm">LLM 与接口</button>
+      <button class="sem-tab" data-sem-tab="health">体检与缓存</button>
+      <button class="sem-tab" data-sem-tab="api">API 调试台</button>
+    </div>
+    <div class="sem-body">
+      <div class="sem-pane active" data-sem-pane="general">
+        <div class="sem-row">
+          <div>
+            <div style="font-weight:600;font-size:13px;">只读查询免确认</div>
+            <div class="sem-row-desc">开启后常规只读查数直接放行；敏感 SQL 与外部操作仍受守门规则保护</div>
+          </div>
+          <button id="roToggle" class="mode-btn" style="font-size:12px;padding:5px 12px;white-space:nowrap;">只读免确认：关</button>
+        </div>
+        <div class="sem-meta-grid">
+          <div class="sem-meta-card"><div class="sem-meta-lbl">当前语义层版本</div><div class="sem-meta-val" id="semVerVal">-</div></div>
+          <div class="sem-meta-card"><div class="sem-meta-lbl">库表检测模式</div><div class="sem-meta-val" id="semModeVal">-</div></div>
+          <div class="sem-meta-card"><div class="sem-meta-lbl">结构快照更新时间</div><div class="sem-meta-val" id="semSnapVal">-</div></div>
+        </div>
+        <div class="sem-actions">
+          <button id="semSyncBtn" class="sem-btn">立即检测库表变更</button>
+          <span id="semSyncMsg" class="sem-msg"></span>
+        </div>
+        <div>
+          <div class="sem-sec-title"><span>待审核提案（仅检测生成，需服务端 --apply 确认合入）</span><span id="semPropCount">0</span></div>
+          <div class="sem-list" id="semPropList"><div class="sem-empty">加载中...</div></div>
+        </div>
+        <div>
+          <div class="sem-sec-title"><span>最近更新审计记录（audit.log）</span></div>
+          <div class="sem-list" id="semAuditList"><div class="sem-empty">加载中...</div></div>
+        </div>
+      </div>
+
+      <div class="sem-pane" data-sem-pane="llm">
+        <div id="cfgReadonlyBanner" style="display:none;padding:8px 12px;border-radius:8px;background:var(--hover-bg);color:var(--text-sub);font-size:12px;">
+          当前环境已锁定只读（ALLOW_UI_SETTINGS_EDIT=false），仅展示脱敏配置，不可通过界面修改。
+        </div>
+        <div class="sem-sec-title"><span>大模型与推理参数</span></div>
+        <div class="cfg-grid">
+          <div class="cfg-field full">
+            <label class="cfg-lbl"><span>LLM Base URL</span><span class="cfg-hint">OpenAI 兼容地址</span></label>
+            <input id="cfg_DEEPSEEK_BASE_URL" class="cfg-inp" placeholder="https://api.deepseek.com">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>默认模型名（LLM_MODEL）</span></label>
+            <input id="cfg_LLM_MODEL" class="cfg-inp" placeholder="deepseek-chat">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>API Key（留空保持不变）</span><span class="cfg-hint" id="cfg_DEEPSEEK_API_KEY_hint"></span></label>
+            <input id="cfg_DEEPSEEK_API_KEY" type="password" class="cfg-inp" placeholder="输入新 Key 以覆盖，绝不回显明文">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>温度（0 ~ 2）</span></label>
+            <input id="cfg_LLM_TEMPERATURE" type="number" step="0.1" min="0" max="2" class="cfg-inp" placeholder="0">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>最大推理步数（3 ~ 30）</span></label>
+            <input id="cfg_MAX_STEPS" type="number" min="3" max="30" class="cfg-inp" placeholder="15">
+          </div>
+        </div>
+
+        <div class="sem-sec-title"><span>数据服务与库表同步</span></div>
+        <div class="cfg-grid">
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>数据服务地址（DATASVC_URL）</span></label>
+            <input id="cfg_DATASVC_URL" class="cfg-inp" placeholder="http://127.0.0.1:8005">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>库表检测模式</span></label>
+            <select id="cfg_SCHEMA_SYNC_MODE" class="cfg-inp"><option value="db">db（只读 information_schema）</option><option value="api">api（企业元数据 HTTP 接口）</option></select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>企业元数据接口 URL</span></label>
+            <input id="cfg_METADATA_API_URL" class="cfg-inp" placeholder="https://meta.internal/api/schemas">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>元数据 Token（留空不变）</span><span class="cfg-hint" id="cfg_METADATA_API_TOKEN_hint"></span></label>
+            <input id="cfg_METADATA_API_TOKEN" type="password" class="cfg-inp" placeholder="Bearer Token">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>自动轮询周期（小时，0=关）</span></label>
+            <input id="cfg_SCHEMA_SYNC_INTERVAL_HOURS" type="number" step="1" min="0" max="720" class="cfg-inp" placeholder="0">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>时间宏基准日（留空自动取最新）</span></label>
+            <input id="cfg_DATA_ANCHOR_DATE" class="cfg-inp" placeholder="YYYY-MM-DD">
+          </div>
+        </div>
+
+        <div class="sem-sec-title"><span>公网搜索与 LangSmith 追踪</span></div>
+        <div class="cfg-grid">
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>Tavily API Key</span><span class="cfg-hint" id="cfg_TAVILY_API_KEY_hint"></span></label>
+            <input id="cfg_TAVILY_API_KEY" type="password" class="cfg-inp" placeholder="留空保持不变">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>Serper API Key</span><span class="cfg-hint" id="cfg_SERPER_API_KEY_hint"></span></label>
+            <input id="cfg_SERPER_API_KEY" type="password" class="cfg-inp" placeholder="留空保持不变">
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>LangSmith 追踪开关</span></label>
+            <select id="cfg_LANGSMITH_TRACING" class="cfg-inp"><option value="false">关闭</option><option value="true">开启</option></select>
+          </div>
+          <div class="cfg-field">
+            <label class="cfg-lbl"><span>LangSmith API Key</span><span class="cfg-hint" id="cfg_LANGSMITH_API_KEY_hint"></span></label>
+            <input id="cfg_LANGSMITH_API_KEY" type="password" class="cfg-inp" placeholder="留空保持不变">
+          </div>
+        </div>
+        <div class="sem-actions">
+          <button id="cfgSaveBtn" class="sem-btn">保存并热生效</button>
+          <span id="cfgSaveMsg" class="sem-msg"></span>
+        </div>
+      </div>
+
+      <div class="sem-pane" data-sem-pane="health">
+        <div class="sem-actions">
+          <button id="healthRunBtn" class="sem-btn">一键全链路体检</button>
+          <span id="healthSummaryMsg" class="sem-msg">检测 Agent 状态库、datasvc、LLM 与元数据接口连通性</span>
+        </div>
+        <div class="sem-list" id="healthCheckList">
+          <div class="chk-row"><span><span class="chk-dot chk-idle"></span>Agent 状态库（MySQL）</span><span style="color:var(--text-dim);">未检测</span></div>
+          <div class="chk-row"><span><span class="chk-dot chk-idle"></span>数据服务（datasvc）</span><span style="color:var(--text-dim);">未检测</span></div>
+          <div class="chk-row"><span><span class="chk-dot chk-idle"></span>大模型推理接口（LLM）</span><span style="color:var(--text-dim);">未检测</span></div>
+          <div class="chk-row"><span><span class="chk-dot chk-idle"></span>企业元数据 API</span><span style="color:var(--text-dim);">未检测</span></div>
+        </div>
+        <div class="sem-row">
+          <div>
+            <div style="font-weight:600;font-size:13px;">查询计划缓存（_PLAN_CACHE）</div>
+            <div class="sem-row-desc" id="cacheCountDesc">当前已缓存 0 条查询计划；调整语义层或调试 Prompt 后可立即清空</div>
+          </div>
+          <button id="clearCacheBtn" class="sem-btn-sec" style="white-space:nowrap;">清空缓存</button>
+        </div>
+        <div>
+          <div class="sem-sec-title">
+            <span>团队用量与 4C4G 实时水位（近 7 天）</span>
+            <button id="usageRefreshBtn" class="sem-btn-sec" style="padding:2px 8px;font-size:11px;">刷新</button>
+          </div>
+          <div class="sem-meta-grid" id="usageSummaryGrid">
+            <div class="sem-meta-card"><div class="sem-meta-lbl">当前活跃对话 / 上限</div><div class="sem-meta-val" id="usageActiveVal">-</div></div>
+            <div class="sem-meta-card"><div class="sem-meta-lbl">近 7 天提问总量</div><div class="sem-meta-val" id="usageTotalVal">-</div></div>
+            <div class="sem-meta-card"><div class="sem-meta-lbl">平均响应耗时</div><div class="sem-meta-val" id="usageAvgMsVal">-</div></div>
+            <div class="sem-meta-card"><div class="sem-meta-lbl">近 7 天累计 Token</div><div class="sem-meta-val" id="usageTokensVal">-</div></div>
+          </div>
+          <div class="sem-list" id="usageByUserList" style="margin-top:6px;"><div class="sem-empty">点击「刷新」加载团队用量与连接池状态</div></div>
+          <div class="sem-sec-title" style="margin-top:10px;"><span>技能调用频次与成功率（近 7 天）</span></div>
+          <div class="sem-list" id="usageBySkillList" style="margin-top:4px;"><div class="sem-empty">点击「刷新」加载技能调用统计</div></div>
+          <div class="sem-sec-title" style="margin-top:10px;">
+            <span>近期用户反馈复盘（👍/👎）</span>
+            <button id="feedbackExportBtn" class="sem-btn-sec" style="padding:2px 8px;font-size:11px;">导出负反馈评测集</button>
+          </div>
+          <div class="sem-list" id="usageFeedbackList" style="margin-top:4px;"><div class="sem-empty">点击「刷新」加载近期用户反馈</div></div>
+        </div>
+      </div>
+
+      <div class="sem-pane" data-sem-pane="api">
+        <div>
+          <div class="sem-sec-title"><span>快捷接口预设（均经服务端鉴权代理，不直连业务库）</span></div>
+          <div class="api-presets" id="apiPresets">
+            <button class="api-chip" data-method="GET" data-path="healthz" data-body="">健康检查 /healthz</button>
+            <button class="api-chip" data-method="GET" data-path="api/semantic/status" data-body="">语义层状态</button>
+            <button class="api-chip" data-method="GET" data-path="api/semantic/labels" data-body="">标签与推荐问法</button>
+            <button class="api-chip" data-method="POST" data-path="api/semantic/sync" data-body="{}">触发库表检测</button>
+            <button class="api-chip" data-method="GET" data-path="api/conversations" data-body="">会话列表</button>
+            <button class="api-chip" data-method="POST" data-path="api/sql" data-body='{"message":"SELECT 1 AS ping"}'>受控 SQL 测试</button>
+          </div>
+        </div>
+        <div class="api-bar">
+          <select id="apiMethod" class="api-sel"><option value="GET">GET</option><option value="POST">POST</option></select>
+          <input id="apiPath" class="api-inp" value="healthz" placeholder="api/semantic/status 或 healthz">
+          <button id="apiSendBtn" class="sem-btn">发送请求</button>
+          <button id="apiCurlBtn" class="sem-btn-sec" title="复制终端 cURL 测试命令">复制 cURL</button>
+        </div>
+        <div>
+          <div class="sem-sec-title"><span>请求体 JSON（仅 POST 使用）</span></div>
+          <textarea id="apiBody" class="api-body" placeholder='{"message": "SELECT 1 AS ping"}'></textarea>
+        </div>
+        <div>
+          <div class="sem-sec-title"><span>响应结果</span><span id="apiRespMeta" style="font-weight:400;color:var(--text-dim);">未发送</span></div>
+          <pre id="apiRespPre" class="api-resp">点击上方预设或“发送请求”直接测试接口…</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="sidebar">
+  <div class="brand"><span>Agent Pipeline</span><button id="semanticBtn" class="brand-gear" title="打开 Agent Pipeline 设置（只读模式、语义层版本与变更检测、API 调试台）">⚙ 设置<span id="semanticVerBadge" style="display:none;"></span><span id="semanticDot" style="display:none;width:7px;height:7px;border-radius:50%;background:#ef4444;position:absolute;top:-2px;right:-2px;"></span></button></div>
+  <button id="newchat">＋ 新建对话</button>
+  <div id="convlist"></div>
+  <div class="foot">会话持久化于服务端</div>
+</div>
+<div id="main">
+  <header>
+    <span class="title" id="convTitle">新对话</span>
+    <div class="hright"><span id="status">就绪</span><button id="canvasToggleBtn" class="mode-btn" style="font-size:12px;padding:3px 10px;display:none;" title="展开或收起右侧画布">画布</button><button id="themeToggle" title="切换深色/浅色主题">🌙</button></div>
+  </header>
+  <div id="workspace">
+    <div id="chatPane">
+      <div id="chat"></div>
+      <div id="inputbar">
+        <div class="inputbox">
+          <div id="attachBar" class="attach-bar" style="display:none;"></div>
+          <div class="inputrow">
+            <textarea id="input" placeholder="输入业务指标、归因分析或上传文件分析（回车发送，Shift+回车换行）"></textarea>
+          </div>
+          <div class="modes">
+            <div class="modes-left">
+              <input id="fileInput" type="file" accept=".csv,.xlsx,.pdf,.docx,.txt,.md,.json" style="display:none;" multiple>
+              <button id="uploadBtn" type="button" class="upload-btn" title="上传 CSV / Excel / PDF / Word / TXT">📎 上传文件</button>
+              <button class="mode-btn" data-mode="off">直接回答</button>
+              <button class="mode-btn active" data-mode="standard">标准思考</button>
+              <button class="mode-btn" data-mode="deep">深度思考</button>
+            </div>
+            <button id="send">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <aside id="canvasPane">
+      <div class="canvas-head">
+        <div class="canvas-title"><span id="canvasTitle">分析画布</span><span id="canvasBadge" class="canvas-badge">0 项</span></div>
+        <div class="cbtns">
+          <button id="canvasWideBtn" class="cbtn" title="切换宽屏/分屏">宽屏</button>
+          <button id="canvasCloseBtn" class="cbtn" title="收起画布">收起 ✕</button>
+        </div>
+      </div>
+      <div id="canvasItems" class="canvas-items" style="display:none;"></div>
+      <div id="canvasTabs" class="canvas-tabs">
+        <button class="canvas-tab active" data-ctab="visual">可视化视图</button>
+        <button class="canvas-tab" data-ctab="table">完整数据表</button>
+        <button class="canvas-tab" data-ctab="meta">口径与溯源</button>
+      </div>
+      <div id="canvasBody" class="canvas-body"></div>
+    </aside>
+  </div>
+</div>
+<script>
+// ---- 简单登录系统 ----
+const loginOverlay = document.getElementById('loginOverlay');
+const loginErr = document.getElementById('loginErr');
+let authToken = localStorage.getItem('agent_token') || '';
+function authFetch(url, opts) {
+  opts = opts || {};
+  const headers = Object.assign({}, opts.headers || {}, authToken ? {'Authorization': 'Bearer ' + authToken} : {});
+  return fetch(url, Object.assign({}, opts, {headers: headers})).then(function (resp) {
+    if (resp.status === 401 && authToken) {
+      authToken = '';
+      try { localStorage.removeItem('agent_token'); } catch (e) {}
+      loginOverlay.style.display = 'flex';
+    }
+    return resp;
+  });
+}
+document.getElementById('loginBtn').addEventListener('click', async function () {
+  const u = document.getElementById('loginUser').value.trim();
+  const p = document.getElementById('loginPass').value;
+  loginErr.textContent = '';
+  try {
+    const resp = await fetch('api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({username: u, password: p})});
+    const data = await resp.json();
+    if (!resp.ok) { loginErr.textContent = data.detail || '登录失败'; return; }
+    authToken = data.token || '';
+    try { localStorage.setItem('agent_token', authToken); } catch (e) {}
+    loginOverlay.style.display = 'none';
+    startApp();
+  } catch (e) { loginErr.textContent = '网络错误: ' + e.message; }
+});
+document.getElementById('loginPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('loginBtn').click(); });
+// ---- 主题切换 ----
+const themeToggle = document.getElementById('themeToggle');
+function applyTheme(t) {
+  document.body.classList.toggle('dark', t === 'dark');
+  themeToggle.textContent = t === 'dark' ? '☀️' : '🌙';
+  try { localStorage.setItem('ap_theme', t); } catch (e) {}
+  if (typeof canvasPane !== 'undefined' && canvasPane && canvasPane.classList.contains('open') && typeof renderCanvas === 'function') renderCanvas();
+}
+themeToggle.onclick = function () {
+  applyTheme(document.body.classList.contains('dark') ? 'light' : 'dark');
+};
+const chat = document.getElementById('chat');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const statusEl = document.getElementById('status');
+const convList = document.getElementById('convlist');
+const convTitle = document.getElementById('convTitle');
+
+let mode = localStorage.getItem('agent_mode') || 'standard';
+let roAuto = localStorage.getItem('agent_ro_auto') === '1';
+const roToggle = document.getElementById('roToggle');
+function renderRoToggle() {
+  roToggle.classList.toggle('active', roAuto);
+  roToggle.textContent = '只读免确认：' + (roAuto ? '开' : '关');
+}
+roToggle.addEventListener('click', () => {
+  roAuto = !roAuto;
+  try { localStorage.setItem('agent_ro_auto', roAuto ? '1' : '0'); } catch (e) {}
+  renderRoToggle();
+});
+renderRoToggle();
+let busy = false;
+
+// ---------- 会话数据模型（localStorage 持久化） ----------
+// convs: [{id, title, sid, created, messages: [{kind:'user'|'ai'|'thinking'|'tool', text}]}]
+function loadConvs() {
+  try { return JSON.parse(localStorage.getItem('agent_convs') || '[]'); }
+  catch(e) { return []; }
+}
+function saveConvs() { /* 会话已由服务端 MySQL 持久化，不再写入 localStorage 避免 5MB 配额溢出 */ }
+let convs = loadConvs();
+let activeId = localStorage.getItem('agent_active') || '';
+
+function activeConv() { return convs.find(c => c.id === activeId) || null; }
+
+function newConv() {
+  const c = { id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+              title: '新对话', sid: '', created: Date.now(), messages: [] };
+  convs.unshift(c);
+  activeId = c.id;
+  saveConvs();
+  renderSidebar();
+  renderChat();
+}
+
+function delConv(id, ev) {
+  ev.stopPropagation();
+  const target = convs.find(c => c.id === id);
+  convs = convs.filter(c => c.id !== id);
+  if (activeId === id) activeId = convs.length ? convs[0].id : '';
+  saveConvs();
+  renderSidebar();
+  renderChat();
+  // 同步删除服务端会话（含消息/证据/计划），避免刷新后复现
+  if (target && target.sid) {
+    authFetch('api/conversations/' + target.sid, { method: 'DELETE' })
+      .catch(() => {});
+  }
+}
+
+// ---------- 侧栏渲染 ----------
+function renderSidebar() {
+  convList.innerHTML = '';
+  for (const c of convs) {
+    const item = document.createElement('div');
+    item.className = 'conv-item' + (c.id === activeId ? ' active' : '');
+    const t = document.createElement('span');
+    t.className = 'ctitle';
+    t.textContent = c.title;
+    const del = document.createElement('button');
+    del.className = 'cdel';
+    del.textContent = '×';
+    del.title = '删除对话';
+    del.addEventListener('click', e => delConv(c.id, e));
+    item.appendChild(t); item.appendChild(del);
+    item.addEventListener('click', () => {
+      if (busy || c.id === activeId) return;
+      activeId = c.id;
+      localStorage.setItem('agent_active', activeId);
+      renderSidebar(); renderChat();
+    });
+    convList.appendChild(item);
+  }
+}
+
+// ---------- 聊天区渲染 ----------
+let _restoringHistory = false;
+function renderChat() {
+  chat.innerHTML = '';
+  curTimeline = null;
+  canvasArtifacts.length = 0;
+  activeCanvasIdx = -1;
+  activeCanvasTab = 'visual';
+  canvasTabsEl.querySelectorAll('.canvas-tab').forEach(b => b.classList.toggle('active', b.dataset.ctab === 'visual'));
+  closeCanvas();
+  canvasToggleBtn.style.display = 'none';
+  const c = activeConv();
+  convTitle.textContent = c ? c.title : '新对话';
+  if (!c || !c.messages.length) {
+    const hint = document.createElement('div');
+    hint.className = 'empty-hint';
+    hint.innerHTML = '<div class="big">Agent Pipeline 智能数据分析</div><div>输入业务指标、归因诊断或报告需求，右侧画布将自动呈现交互图表与明细</div><div class="starter-grid"></div>';
+    const sg = hint.querySelector('.starter-grid');
+    DYNAMIC_STARTERS.forEach((item) => {
+      const t = item.title, q = item.query;
+      const card = document.createElement('div');
+      card.className = 'starter-card';
+      card.innerHTML = '<div class="sc-t"></div><div class="sc-d"></div>';
+      card.querySelector('.sc-t').textContent = t;
+      card.querySelector('.sc-d').textContent = q;
+      card.onclick = () => { if (!busy) { input.value = q; send(); } };
+      sg.appendChild(card);
+    });
+    chat.appendChild(hint);
+    return;
+  }
+  _restoringHistory = true;
+  try {
+    for (const m of c.messages) appendMsgEl(m);
+  } finally {
+    _restoringHistory = false;
+  }
+  if (canvasArtifacts.length) {
+    openCanvas(canvasArtifacts.length - 1);
+  }
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function buildReportBox(rp) {
+  const box = document.createElement('div');
+  box.className = 'chartbox reportbox';
+  const st = document.createElement('div');
+  st.className = 'ctitle';
+  st.textContent = '分析报告';
+  box.appendChild(st);
+  const concl = document.createElement('div');
+  concl.style.cssText = 'font-weight:600;margin:6px 0;';
+  concl.textContent = rp.conclusion || '';
+  box.appendChild(concl);
+  const sections = [['关键发现', 'findings'], ['数据证据', 'evidence'], ['风险与局限', 'risks'], ['建议', 'suggestions']];
+  for (const [title, key] of sections) {
+    const items = rp[key] || [];
+    if (!items.length) continue;
+    const h = document.createElement('div');
+    h.style.cssText = 'color:#888;font-size:12px;margin:8px 0 4px;';
+    h.textContent = title;
+    box.appendChild(h);
+    const ul = document.createElement('ul');
+    ul.style.cssText = 'margin:0;padding-left:18px;font-size:13px;';
+    for (const it of items) {
+      const li = document.createElement('li');
+      li.textContent = it;
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+  }
+  return box;
+}
+
+const COL_LABELS = {
+  value: '指标数值',
+  sales_amount: '销售额',
+  sales_orders: '订单数',
+  sales_qty: '销售数量',
+  purchase_amount: '采购额',
+  purchase_orders: '采购订单数',
+  inventory_qty: '库存量',
+  customer_region: '客户区域',
+  supplier_region: '供应商区域',
+  material: '物料',
+  material_code: '物料编码',
+  customer: '客户',
+  supplier: '供应商',
+  order_date: '日期',
+  order_week: '周',
+  order_month: '月份',
+  warehouse: '仓库',
+  channel: '销售渠道',
+};
+function fmtCol(c) { return COL_LABELS[c] || c; }
+let DYNAMIC_STARTERS = [
+  {title: '🔎 探索可用数据', query: '当前有哪些业务表和指标可以查询？'},
+  {title: '📊 数据概况统计', query: '帮我查看核心业务表的数据量与时间范围'},
+];
+
+const CHART_PALETTE = ['#4a6cf7', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#64748b'];
+
+function fmtNum(v) {
+  if (typeof v !== 'number' || isNaN(v)) return String(v ?? '');
+  return Number.isInteger(v) ? v.toLocaleString('zh-CN') : v.toLocaleString('zh-CN', {maximumFractionDigits: 2});
+}
+
+function fmtCompactAxis(v) {
+  if (typeof v !== 'number' || isNaN(v)) return v;
+  const abs = Math.abs(v);
+  if (abs >= 1e8) return (v / 1e8).toFixed(1).replace(/\.0$/, '') + '亿';
+  if (abs >= 1e4) return (v / 1e4).toFixed(1).replace(/\.0$/, '') + '万';
+  return v.toLocaleString('zh-CN');
+}
+
+function downloadCsv(payload) {
+  const cols = payload.columns || [];
+  const rows = payload.rows || [];
+  const esc = (x) => {
+    const s = x === null || x === undefined ? '' : String(x);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  const csv = '\uFEFF' + [cols.map(esc).join(','), ...rows.map(r => r.map(esc).join(','))].join('\r\n');
+  const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'query_result_' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function renderKpiCard(box, payload) {
+  box.classList.add('kpibox');
+  const cols = payload.columns || [];
+  const row = (payload.rows && payload.rows[0]) || [];
+  const grid = document.createElement('div');
+  grid.className = 'kpi-grid';
+  const cmp = payload.compare && !payload.compare.error ? payload.compare : null;
+
+  cols.forEach((c, idx) => {
+    const val = row[idx];
+    const item = document.createElement('div');
+    item.className = 'kpi-item';
+    const lbl = document.createElement('div');
+    lbl.className = 'kpi-label';
+    lbl.textContent = fmtCol(c);
+    const vEl = document.createElement('div');
+    vEl.className = 'kpi-value';
+    vEl.textContent = typeof val === 'number' ? fmtNum(val) : String(val ?? '—');
+    item.appendChild(lbl);
+    item.appendChild(vEl);
+
+    if (idx === 0 && cmp && cmp.rows && cmp.rows.length) {
+      const cr = cmp.rows[0];
+      const prev = cr[cr.length - 2];
+      const g = cr[cr.length - 1];
+      const sub = document.createElement('div');
+      sub.className = 'kpi-sub';
+      if (g !== null && g !== undefined) {
+        const badge = document.createElement('span');
+        badge.className = 'kpi-badge ' + (g >= 0 ? 'up' : 'down');
+        badge.textContent = (g >= 0 ? '▲ +' : '▼ ') + g + '%';
+        sub.appendChild(badge);
+      }
+      const ptxt = document.createElement('span');
+      ptxt.textContent = (cmp.type === 'mom' ? '上期同期: ' : '去年同期: ') + (typeof prev === 'number' ? fmtNum(prev) : '—');
+      sub.appendChild(ptxt);
+      item.appendChild(sub);
+    }
+    grid.appendChild(item);
+  });
+  box.appendChild(grid);
+}
+
+function renderDataTable(box, payload) {
+  const cols = payload.columns || [];
+  const origRows = payload.rows || [];
+  if (!cols.length || !origRows.length) return;
+
+  const isNumCol = cols.map((_, ci) => {
+    const sample = origRows.slice(0, 10).map(r => r[ci]).filter(v => v !== null && v !== '');
+    return sample.length > 0 && sample.every(v => typeof v === 'number' || (!isNaN(Number(v)) && v !== ''));
+  });
+
+  let sortCol = -1, sortAsc = false, expanded = false;
+  const wrap = document.createElement('div');
+  wrap.className = 'tbl-wrap';
+  const tbl = document.createElement('table');
+  wrap.appendChild(tbl);
+  box.appendChild(wrap);
+
+  const bar = document.createElement('div');
+  bar.className = 'tbl-bar';
+  const lin = document.createElement('div');
+  lin.className = 'clineage';
+  if (payload.artifact_ref) lin.textContent = '数据引用: ' + payload.artifact_ref;
+  bar.appendChild(lin);
+
+  const btnGroup = document.createElement('div');
+  btnGroup.className = 'cbtns';
+
+  let toggleBtn = null;
+  if (origRows.length > 20) {
+    toggleBtn = document.createElement('button');
+    toggleBtn.className = 'cbtn';
+    toggleBtn.onclick = () => { expanded = !expanded; drawTable(); };
+    btnGroup.appendChild(toggleBtn);
+  }
+
+  if (origRows.length <= 1) {
+    const csvBtn = document.createElement('button');
+    csvBtn.className = 'cbtn';
+    csvBtn.textContent = '导出CSV';
+    csvBtn.onclick = () => downloadCsv(payload);
+    btnGroup.appendChild(csvBtn);
+  }
+  bar.appendChild(btnGroup);
+  box.appendChild(bar);
+
+  function drawTable() {
+    tbl.innerHTML = '';
+    const thead = document.createElement('tr');
+    cols.forEach((c, ci) => {
+      const th = document.createElement('th');
+      if (isNumCol[ci]) th.className = 'num';
+      const arrow = sortCol === ci ? (sortAsc ? ' ▲' : ' ▼') : '';
+      th.textContent = fmtCol(c) + arrow;
+      th.title = '点击排序';
+      th.onclick = () => {
+        if (sortCol === ci) sortAsc = !sortAsc;
+        else { sortCol = ci; sortAsc = !isNumCol[ci]; }
+        drawTable();
+      };
+      thead.appendChild(th);
+    });
+    tbl.appendChild(thead);
+
+    let viewRows = origRows.slice();
+    if (sortCol >= 0) {
+      viewRows.sort((a, b) => {
+        const av = a[sortCol], bv = b[sortCol];
+        if (isNumCol[sortCol]) {
+          return sortAsc ? Number(av) - Number(bv) : Number(bv) - Number(av);
+        }
+        return sortAsc ? String(av ?? '').localeCompare(String(bv ?? ''), 'zh-CN')
+                       : String(bv ?? '').localeCompare(String(av ?? ''), 'zh-CN');
+      });
+    }
+    const limit = expanded ? viewRows.length : 20;
+    for (const r of viewRows.slice(0, limit)) {
+      const tr = document.createElement('tr');
+      r.forEach((v, ci) => {
+        const td = document.createElement('td');
+        if (isNumCol[ci]) {
+          td.className = 'num';
+          const num = typeof v === 'number' ? v : Number(v);
+          td.textContent = (v !== null && v !== '' && !isNaN(num)) ? fmtNum(num) : String(v ?? '');
+        } else {
+          td.textContent = String(v ?? '');
+        }
+        tr.appendChild(td);
+      });
+      tbl.appendChild(tr);
+    }
+    if (toggleBtn) {
+      toggleBtn.textContent = expanded ? '收起' : '展开全部 (' + origRows.length + ' 行)';
+    }
+  }
+  drawTable();
+}
+
+function appendChartBox(turn, payload) {
+  const isSingle = payload._isKpi || (payload.rows && payload.rows.length === 1);
+  if (isSingle) {
+    // 单行核心指标直接轻量内嵌在左侧回复下方，不强弹半屏右侧画布
+    const box = document.createElement('div');
+    box.className = 'chartbox kpibox';
+    const chead = document.createElement('div');
+    chead.className = 'chead';
+    const st = document.createElement('div');
+    st.className = 'ctitle';
+    const qTag = turn && turn.dataset && turn.dataset.qidx ? ('Q' + turn.dataset.qidx + ' · ') : '';
+    const kTitle = deriveArtifactTitle('kpi', payload, turn);
+    st.textContent = qTag + kTitle + ' · 语义层 v' + (payload.sem_ver || '1.0');
+    chead.appendChild(st);
+    box.appendChild(chead);
+    renderKpiCard(box, payload);
+    turn.appendChild(box);
+    return box;
+  }
+  const idx = registerCanvasArtifact('chart', payload, turn);
+  const card = buildCanvasTriggerCard(idx, 'chart', payload);
+  turn.appendChild(card);
+  return card;
+}
+function appendMsgEl(m) {
+  const c = activeConv();
+  if (m.kind === 'user') {
+    const qIdx = chat.querySelectorAll(':scope > .turn[data-qidx]').length + 1;
+    const turn = document.createElement('div');
+    turn.className = 'turn';
+    turn.dataset.qidx = String(qIdx);
+    turn.dataset.question = String(m.text || '').trim();
+    chat.appendChild(turn);
+    const d = document.createElement('div');
+    d.className = 'msg-user';
+    const b = document.createElement('div');
+    b.className = 'bubble';
+    const tag = document.createElement('span');
+    tag.className = 'turn-qtag';
+    tag.textContent = 'Q' + qIdx;
+    b.appendChild(tag);
+    b.appendChild(document.createTextNode(m.text || ''));
+    d.appendChild(b); turn.appendChild(d);
+  } else if (m.kind === 'thinking' || m.kind === 'tool') {
+    const turn = lastTurn();
+    const p = document.createElement('div');
+    p.className = 'panel ' + m.kind;
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.innerHTML = '<span class="arrow">▶</span><span></span>';
+    head.lastChild.textContent = m.kind === 'thinking' ? '思考过程' : '工具调用';
+    const body = document.createElement('div');
+    body.className = 'body';
+    body.textContent = m.text;
+    head.addEventListener('click', () => p.classList.toggle('open'));
+    p.appendChild(head); p.appendChild(body); turn.appendChild(p);
+  } else if (m.kind === 'ai') {
+    const turn = lastTurn();
+    if (m.thinkLog && m.thinkLog.length) {
+      const box = document.createElement('div');
+      box.className = 'think-box done';
+      const stepsCnt = m.thinkLog.filter(x => x.type === 'step').length;
+      const head = document.createElement('div');
+      head.className = 'think-head';
+      head.innerHTML = '<div class="think-head-l"><span class="think-dot"></span><span class="think-status"></span></div><div class="think-meta"><span class="think-chev">▶</span></div>';
+      head.querySelector('.think-status').textContent = '思考与执行过程（共 ' + stepsCnt + ' 步）';
+      const body = document.createElement('div');
+      body.className = 'think-body';
+      for (const it of m.thinkLog) {
+        if (it.type === 'thought') {
+          const t = document.createElement('div');
+          t.className = 'tl-thought'; t.textContent = it.text || '';
+          body.appendChild(t);
+        } else if (it.type === 'step') {
+          const s = document.createElement('div');
+          s.className = 'tl-step ' + (it.ok === false ? 'fail' : 'ok');
+          const top = document.createElement('div'); top.className = 'tl-step-top';
+          const tt = document.createElement('span'); tt.className = 'tl-step-title'; tt.textContent = it.label || '';
+          const td = document.createElement('span'); td.className = 'tl-step-dur';
+          if (it.elapsed_ms !== undefined && it.elapsed_ms !== null) td.textContent = it.elapsed_ms >= 1000 ? (it.elapsed_ms / 1000).toFixed(1) + 's' : it.elapsed_ms + 'ms';
+          top.appendChild(tt); top.appendChild(td); s.appendChild(top);
+          if (it.summary) {
+            const sm = document.createElement('div'); sm.className = 'tl-step-sum' + (it.ok === false ? ' fail' : '');
+            sm.textContent = (it.ok === false ? '✗ ' : '✓ ') + it.summary;
+            s.appendChild(sm);
+          }
+          body.appendChild(s);
+        }
+      }
+      head.addEventListener('click', () => box.classList.toggle('open'));
+      box.appendChild(head); box.appendChild(body);
+      turn.appendChild(box);
+    }
+    const el = document.createElement('div');
+    el.className = 'msg-ai';
+    turn.appendChild(buildAIBlock(el, m));
+    renderMarkdown(el, m.text);
+    for (const kp of (m.kpis || [])) appendChartBox(turn, Object.assign({}, kp, {_isKpi: true}));
+    for (const cp of (m.charts || [])) appendChartBox(turn, cp);
+    if (m.report) { const idx = registerCanvasArtifact('report', m.report, turn); turn.appendChild(buildCanvasTriggerCard(idx, 'report', m.report)); }
+  }
+  chat.scrollTop = chat.scrollHeight;
+}
+
+function lastTurn() {
+  let t = chat.lastElementChild;
+  if (!t || !t.classList.contains('turn')) {
+    t = document.createElement('div');
+    t.className = 'turn';
+    chat.appendChild(t);
+  }
+  return t;
+}
+
+// ---------- AI 消息操作（复制/重新生成） ----------
+function buildAIBlock(el, m) {
+  const block = document.createElement('div');
+  block.className = 'ai-block';
+  block.appendChild(el);
+  const acts = document.createElement('div');
+  acts.className = 'ai-actions';
+  const cp = document.createElement('button');
+  cp.className = 'ai-act'; cp.textContent = '复制';
+  cp.onclick = function () {
+    const t = m.text || el.textContent || '';
+    const done = () => { cp.textContent = '已复制'; setTimeout(() => cp.textContent = '复制', 1500); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(t).then(done).catch(() => fallbackCopy(t, done));
+    } else fallbackCopy(t, done);
+  };
+  acts.appendChild(cp);
+  const rg = document.createElement('button');
+  rg.className = 'ai-act'; rg.textContent = '重新生成';
+  rg.onclick = function () { regenerate(m); };
+  acts.appendChild(rg);
+  block.appendChild(acts);
+  return block;
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) {}
+  document.body.removeChild(ta);
+}
+function regenerate(m) {
+  if (busy) return;
+  const c = activeConv();
+  const idx = c.messages.indexOf(m);
+  if (idx < 0) return;
+  let ui = idx - 1;
+  while (ui >= 0 && c.messages[ui].kind !== 'user') ui--;
+  if (ui < 0) return;
+  const text = c.messages[ui].text;
+  c.messages = c.messages.slice(0, ui);
+  renderChat();
+  input.value = text;
+  send();
+}
+
+// ---------- 发送与流式 ----------
+let curThinking = null, curTool = null, curAI = null;
+let curPlanEl = null;  // 当前计划卡片（跨轮复用计划时避免堆叠、进度落错卡片）
+let curAbort = null;   // 流式请求中止控制器（支持「停止生成」）
+
+function ensurePanel(kind) {
+  const c = activeConv();
+  const m = { kind, text: '' };
+  c.messages.push(m);
+  const turn = lastTurn();
+  const p = document.createElement('div');
+  p.className = 'panel ' + kind;
+  const head = document.createElement('div');
+  head.className = 'head';
+  head.innerHTML = '<span class="arrow">▶</span><span></span>';
+  head.lastChild.textContent = kind === 'thinking' ? '思考过程' : '工具调用';
+  const body = document.createElement('div');
+  body.className = 'body';
+  head.addEventListener('click', () => p.classList.toggle('open'));
+  p.appendChild(head); p.appendChild(body); turn.appendChild(p);
+  chat.scrollTop = chat.scrollHeight;
+  return { m, body };
+}
+
+function sanitizeHtml(raw) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = raw;
+  tpl.content.querySelectorAll('script,iframe,object,embed,style,link,meta').forEach(n => n.remove());
+  tpl.content.querySelectorAll('*').forEach(el => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = (attr.value || '').trim().toLowerCase();
+      if (name.startsWith('on') || ((name === 'href' || name === 'src') && val.startsWith('javascript:'))) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return tpl.innerHTML;
+}
+function extractSuggestions(text) {
+  const m = String(text || '').match(/\n?【推荐追问】([^\n]+)\s*$/);
+  if (!m) return { body: text || '', suggestions: [] };
+  const items = m[1].split(/[|｜]/).map(s => s.trim()).filter(Boolean).slice(0, 4);
+  return { body: String(text).slice(0, m.index).trimEnd(), suggestions: items };
+}
+function simpleMarkdown(md) {
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inlineFmt = s => esc(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const lines = String(md || '').split(/\r?\n/);
+  let out = [], i = 0;
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (ln.trim().startsWith('```')) {
+      const code = []; i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) { code.push(esc(lines[i])); i++; }
+      out.push('<pre><code>' + code.join('\n') + '</code></pre>'); i++; continue;
+    }
+    if (/^\s*\|.+\|\s*$/.test(ln) && i + 1 < lines.length && /^\s*\|[\s:|\-]+\|\s*$/.test(lines[i + 1])) {
+      const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const headers = parseRow(ln); i += 2;
+      let thtml = '<table><thead><tr>' + headers.map(h => '<th>' + inlineFmt(h) + '</th>').join('') + '</tr></thead><tbody>';
+      while (i < lines.length && /^\s*\|.+\|\s*$/.test(lines[i])) {
+        thtml += '<tr>' + parseRow(lines[i]).map(c => '<td>' + inlineFmt(c) + '</td>').join('') + '</tr>'; i++;
+      }
+      out.push(thtml + '</tbody></table>'); continue;
+    }
+    if (/^###\s+/.test(ln)) { out.push('<h3>' + inlineFmt(ln.replace(/^###\s+/, '')) + '</h3>'); i++; continue; }
+    if (/^##\s+/.test(ln)) { out.push('<h2>' + inlineFmt(ln.replace(/^##\s+/, '')) + '</h2>'); i++; continue; }
+    if (/^#\s+/.test(ln)) { out.push('<h1>' + inlineFmt(ln.replace(/^#\s+/, '')) + '</h1>'); i++; continue; }
+    if (/^>\s?/.test(ln)) { out.push('<blockquote>' + inlineFmt(ln.replace(/^>\s?/, '')) + '</blockquote>'); i++; continue; }
+    if (/^\s*[-*]\s+/.test(ln)) {
+      let items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) { items.push('<li>' + inlineFmt(lines[i].replace(/^\s*[-*]\s+/, '')) + '</li>'); i++; }
+      out.push('<ul>' + items.join('') + '</ul>'); continue;
+    }
+    if (/^\s*\d+\.\s+/.test(ln)) {
+      let items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { items.push('<li>' + inlineFmt(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>'); i++; }
+      out.push('<ol>' + items.join('') + '</ol>'); continue;
+    }
+    if (!ln.trim()) { i++; continue; }
+    out.push('<p>' + inlineFmt(ln) + '</p>'); i++;
+  }
+  return out.join('');
+}
+function renderMarkdown(el, text) {
+  const parsed = extractSuggestions(text);
+  try {
+    const rawHtml = (typeof marked !== 'undefined') ? marked.parse(parsed.body) : simpleMarkdown(parsed.body);
+    el.innerHTML = sanitizeHtml(rawHtml);
+  } catch (e) {
+    el.textContent = parsed.body;
+  }
+  // 渲染可点击推荐追问芯片
+  const parent = el.parentElement;
+  if (parent) {
+    const oldRow = parent.querySelector(':scope > .sugg-row');
+    if (oldRow) oldRow.remove();
+    if (parsed.suggestions.length) {
+      const row = document.createElement('div');
+      row.className = 'sugg-row';
+      for (const q of parsed.suggestions) {
+        const btn = document.createElement('button');
+        btn.className = 'sugg-chip';
+        btn.textContent = '↗ ' + q;
+        btn.onclick = () => { if (!busy) { input.value = q; send(); } };
+        row.appendChild(btn);
+      }
+      parent.appendChild(row);
+    }
+    // 回答质量 👍/👎 反馈栏（仅在最终有内容的助手消息上展示）
+    if (parent.closest && parent.closest('.msg.assistant') && parsed.body && parsed.body.length > 12) {
+      const oldFb = parent.querySelector(':scope > .fb-row');
+      if (!oldFb) {
+        const fb = document.createElement('div');
+        fb.className = 'fb-row';
+        fb.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;color:var(--text-dim);';
+        const mkBtn = (icon, label, rating) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'cbtn';
+          b.style.cssText = 'padding:2px 8px;font-size:11px;';
+          b.textContent = icon + ' ' + label;
+          b.onclick = async () => {
+            let comment = '';
+            if (rating === -1) {
+              const note = window.prompt('可选：简单说明哪里不准确（如口径/字段/图表），留空直接提交：', '');
+              if (note === null) return;
+              comment = note.trim();
+            }
+            try {
+              const hdrs = {'Content-Type': 'application/json'};
+              if (typeof authToken !== 'undefined' && authToken) hdrs['Authorization'] = 'Bearer ' + authToken;
+              await fetch('/api/feedback', {
+                method: 'POST',
+                headers: hdrs,
+                body: JSON.stringify({
+                  session_id: (typeof activeId !== 'undefined' ? activeId : ''),
+                  rating: rating,
+                  answer_preview: parsed.body.slice(0, 300),
+                  comment: comment,
+                }),
+              });
+              fb.textContent = rating === 1 ? '已记录 👍 感谢反馈' : '已记录 👎 将用于优化口径';
+            } catch (e) {
+              fb.textContent = '反馈提交失败';
+            }
+          };
+          return b;
+        };
+        fb.appendChild(mkBtn('👍', '有帮助', 1));
+        fb.appendChild(mkBtn('👎', '需改进', -1));
+        parent.appendChild(fb);
+      }
+    }
+  }
+}
+
+// ---------- 右侧画布管理器（Split-Screen Canvas） ----------
+const canvasPane = document.getElementById('canvasPane');
+const canvasTitle = document.getElementById('canvasTitle');
+const canvasBadge = document.getElementById('canvasBadge');
+const canvasItemsEl = document.getElementById('canvasItems');
+const canvasTabsEl = document.getElementById('canvasTabs');
+const canvasBody = document.getElementById('canvasBody');
+const canvasToggleBtn = document.getElementById('canvasToggleBtn');
+const canvasWideBtn = document.getElementById('canvasWideBtn');
+const canvasCloseBtn = document.getElementById('canvasCloseBtn');
+
+const canvasArtifacts = []; // [{id, kind: 'chart'|'kpi'|'report', title, payload}]
+let activeCanvasIdx = -1;
+let activeCanvasTab = 'visual';
+
+function openCanvas(idx) {
+  if (idx !== undefined && idx >= 0 && idx < canvasArtifacts.length) activeCanvasIdx = idx;
+  if (activeCanvasIdx < 0 && canvasArtifacts.length) activeCanvasIdx = canvasArtifacts.length - 1;
+  if (activeCanvasIdx < 0) return;
+  canvasPane.classList.add('open');
+  canvasToggleBtn.style.display = 'inline-block';
+  canvasToggleBtn.textContent = '收起画布';
+  renderCanvas();
+}
+function closeCanvas() {
+  canvasPane.classList.remove('open', 'wide');
+  canvasWideBtn.textContent = '宽屏';
+  if (canvasArtifacts.length) {
+    canvasToggleBtn.style.display = 'inline-block';
+    canvasToggleBtn.textContent = '打开画布 (' + canvasArtifacts.length + ')';
+  }
+}
+canvasToggleBtn.addEventListener('click', () => canvasPane.classList.contains('open') ? closeCanvas() : openCanvas());
+canvasCloseBtn.addEventListener('click', closeCanvas);
+canvasWideBtn.addEventListener('click', () => {
+  const isWide = canvasPane.classList.toggle('wide');
+  canvasWideBtn.textContent = isWide ? '分屏' : '宽屏';
+});
+canvasTabsEl.querySelectorAll('.canvas-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeCanvasTab = btn.dataset.ctab;
+    canvasTabsEl.querySelectorAll('.canvas-tab').forEach(b => b.classList.toggle('active', b === btn));
+    renderCanvas();
+  });
+});
+
+function deriveArtifactTitle(kind, payload, turnEl) {
+  const p = payload || {};
+  // 1. 优先使用显式标题或 Vega-Lite spec.title
+  if (p.title && String(p.title).trim()) return String(p.title).trim();
+  const vsTitle = p.vega_spec && p.vega_spec.title;
+  if (typeof vsTitle === 'string' && vsTitle.trim()) return vsTitle.trim();
+  if (vsTitle && typeof vsTitle === 'object' && vsTitle.text) return String(vsTitle.text).trim();
+
+  if (kind === 'report') {
+    const c = String(p.conclusion || '').trim();
+    return c ? ('分析报告：' + c.slice(0, 18) + (c.length > 18 ? '…' : '')) : '结构化分析报告';
+  }
+  // 2. 根据返回列自动推导中文业务标题（如“按客户区域看销售额”）
+  const cols = Array.isArray(p.columns) ? p.columns : [];
+  const rows = Array.isArray(p.rows) ? p.rows : [];
+  const sample = rows[0] || [];
+  const numCols = [];
+  const dimCols = [];
+  cols.forEach((c, i) => {
+    if (typeof sample[i] === 'number' && !isNaN(sample[i])) numCols.push(fmtCol(c));
+    else dimCols.push(fmtCol(c));
+  });
+  if (kind === 'kpi') {
+    return numCols.length ? ('核心指标 · ' + numCols.slice(0, 2).join(' / ')) : '核心指标';
+  }
+  const cmpSuffix = p.compare && !p.compare.error ? '（含同环比）' : '';
+  if (dimCols.length && numCols.length) {
+    return '按' + dimCols.slice(0, 2).join('/') + '看' + numCols.slice(0, 2).join('与') + cmpSuffix;
+  }
+  if (numCols.length) return numCols.slice(0, 2).join('与') + '统计' + cmpSuffix;
+  const qTxt = (turnEl && turnEl.dataset && turnEl.dataset.question) || '';
+  if (qTxt) return qTxt.slice(0, 20) + (qTxt.length > 20 ? '…' : '');
+  return '数据报表 (' + (p.row_count ?? rows.length) + '行)';
+}
+
+function registerCanvasArtifact(kind, payload, turnEl) {
+  const tEl = turnEl || lastTurn();
+  const qIdx = (tEl && tEl.dataset && tEl.dataset.qidx) ? Number(tEl.dataset.qidx) : 0;
+  const question = (tEl && tEl.dataset && tEl.dataset.question) || '';
+  const ref = payload && payload.artifact_ref ? String(payload.artifact_ref) : '';
+  const baseTitle = deriveArtifactTitle(kind, payload, tEl);
+  const title = (qIdx ? ('Q' + qIdx + ' · ') : '') + baseTitle;
+  let idx = ref ? canvasArtifacts.findIndex(a => a.ref && a.ref === ref && a.kind === kind) : -1;
+  const item = { id: 'ca_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), ref, kind, title, baseTitle, qIdx, question, payload };
+  if (idx >= 0) canvasArtifacts[idx] = item;
+  else { canvasArtifacts.push(item); idx = canvasArtifacts.length - 1; }
+  canvasBadge.textContent = canvasArtifacts.length + ' 项';
+  if (!_restoringHistory) openCanvas(idx);
+  return idx;
+}
+
+function renderCanvas() {
+  if (activeCanvasIdx < 0 || !canvasArtifacts[activeCanvasIdx]) return;
+  const cur = canvasArtifacts[activeCanvasIdx];
+  canvasTitle.textContent = cur.title;
+  canvasBadge.textContent = (activeCanvasIdx + 1) + ' / ' + canvasArtifacts.length;
+
+  // 多项切换胶囊栏
+  if (canvasArtifacts.length > 1) {
+    canvasItemsEl.style.display = 'flex';
+    canvasItemsEl.innerHTML = '';
+    canvasArtifacts.forEach((a, i) => {
+      const p = document.createElement('button');
+      p.className = 'canvas-pill' + (i === activeCanvasIdx ? ' active' : '');
+      p.textContent = (i + 1) + '. ' + a.title;
+      p.onclick = () => { activeCanvasIdx = i; renderCanvas(); };
+      canvasItemsEl.appendChild(p);
+    });
+  } else {
+    canvasItemsEl.style.display = 'none';
+  }
+
+  // 报告无数据表/SQL 标签时隐藏 Tab 栏
+  canvasTabsEl.style.display = cur.kind === 'report' ? 'none' : 'flex';
+  canvasBody.innerHTML = '';
+
+  if (cur.kind === 'report') {
+    canvasBody.appendChild(buildReportBox(cur.payload));
+    return;
+  }
+  const p = cur.payload;
+  if (activeCanvasTab === 'visual') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const chead = document.createElement('div');
+    chead.className = 'chead';
+    const st = document.createElement('div');
+    st.className = 'ctitle';
+    st.textContent = cur.title + ' · 语义层 v' + (p.sem_ver || '1.0');
+    chead.appendChild(st);
+    box.appendChild(chead);
+    if (cur.question) {
+      const qsub = document.createElement('div');
+      qsub.className = 'canvas-qsub';
+      qsub.textContent = '对应提问：' + cur.question;
+      box.appendChild(qsub);
+    }
+    canvasBody.appendChild(box);
+    if (cur.kind === 'kpi') {
+      renderKpiCard(box, p);
+      renderDataTable(box, p);
+    } else {
+      const chartEl = document.createElement('div');
+      chartEl.className = 'chart';
+      box.appendChild(chartEl);
+      try { renderChart(chartEl, p, box); } catch (e) { chartEl.textContent = '图表渲染失败'; }
+      addChartActions(box, chartEl, p);
+    }
+  } else if (activeCanvasTab === 'table') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const search = document.createElement('input');
+    search.className = 'canvas-search';
+    search.placeholder = '搜索过滤表格任意列…';
+    box.appendChild(search);
+    const holder = document.createElement('div');
+    box.appendChild(holder);
+    canvasBody.appendChild(box);
+    const drawFiltered = () => {
+      holder.innerHTML = '';
+      const q = search.value.trim().toLowerCase();
+      const filteredRows = q ? (p.rows || []).filter(r => r.some(v => String(v ?? '').toLowerCase().includes(q))) : (p.rows || []);
+      renderDataTable(holder, Object.assign({}, p, {rows: filteredRows}));
+    };
+    search.addEventListener('input', drawFiltered);
+    drawFiltered();
+  } else if (activeCanvasTab === 'meta') {
+    const box = document.createElement('div');
+    box.className = 'chartbox';
+    box.style.marginTop = '0';
+    const rowsInfo = [
+      ['语义层版本', 'v' + (p.sem_ver || '1.0')],
+      ['返回行数', String(p.row_count ?? (p.rows || []).length) + ' 行'],
+      ['数据引用 ID', p.artifact_ref || '—'],
+      ['展示字段', (p.columns || []).map(fmtCol).join('、') || '—'],
+    ];
+    if (p.compare && p.compare.note) rowsInfo.push(['对比口径说明', p.compare.note]);
+    const tbl = document.createElement('table');
+    for (const [k, v] of rowsInfo) {
+      const tr = document.createElement('tr');
+      const th = document.createElement('th'); th.style.width = '120px'; th.textContent = k;
+      const td = document.createElement('td'); td.style.whiteSpace = 'normal'; td.textContent = v;
+      tr.appendChild(th); tr.appendChild(td); tbl.appendChild(tr);
+    }
+    box.appendChild(tbl);
+    canvasBody.appendChild(box);
+  }
+}
+
+function buildCanvasTriggerCard(idx, kind, payload) {
+  const card = document.createElement('div');
+  card.className = 'canvas-trigger';
+  if (payload && payload.artifact_ref) card.dataset.ref = String(payload.artifact_ref);
+  const art = canvasArtifacts[idx] || {};
+  const icon = kind === 'report' ? '📑' : kind === 'kpi' ? '🎯' : '📊';
+  const rowCnt = payload.row_count ?? (payload.rows || []).length;
+  const name = art.title || deriveArtifactTitle(kind, payload);
+  const cnCols = (payload.columns || []).map(fmtCol).join('、');
+  const meta = kind === 'report' ? (payload.conclusion || '').slice(0, 48)
+    : (rowCnt + ' 行 · 字段：' + cnCols + ' · 点击在右侧画布查看');
+  card.innerHTML = '<div class="ct-left"><span class="ct-icon">' + icon + '</span><div style="min-width:0"><div class="ct-name"></div><div class="ct-meta"></div></div></div><span class="ct-open">在画布查看 →</span>';
+  card.querySelector('.ct-name').textContent = name;
+  card.querySelector('.ct-meta').textContent = meta;
+  card.addEventListener('click', () => { activeCanvasTab = 'visual'; openCanvas(idx); });
+  return card;
+}
+function ensureAI() {
+  const c = activeConv();
+  const m = { kind: 'ai', text: '' };
+  c.messages.push(m);
+  const turn = lastTurn();
+  const el = document.createElement('div');
+  el.className = 'msg-ai';
+  turn.appendChild(buildAIBlock(el, m));
+  return { m, el };
+}
+
+
+
+let pendingAttachments = [];
+const attachBar = document.getElementById('attachBar');
+const fileInput = document.getElementById('fileInput');
+const uploadBtn = document.getElementById('uploadBtn');
+
+function renderAttachBar() {
+  if (!pendingAttachments.length) {
+    attachBar.style.display = 'none';
+    attachBar.innerHTML = '';
+    return;
+  }
+  attachBar.style.display = 'flex';
+  attachBar.innerHTML = '';
+  pendingAttachments.forEach((a, i) => {
+    const chip = document.createElement('span');
+    chip.className = 'attach-chip';
+    const meta = a.kind === 'table' ? (a.row_count + '行') : (a.chunk_count + '段');
+    const lbl = document.createElement('span');
+    lbl.textContent = (a.kind === 'table' ? '📊 ' : '📄 ') + a.filename + ' (' + meta + ')';
+    const del = document.createElement('button');
+    del.textContent = '×';
+    del.onclick = () => { pendingAttachments.splice(i, 1); renderAttachBar(); };
+    chip.appendChild(lbl); chip.appendChild(del);
+    attachBar.appendChild(chip);
+  });
+}
+
+uploadBtn.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', async () => {
+  for (const f of Array.from(fileInput.files || [])) {
+    const fd = new FormData();
+    fd.append('file', f);
+    statusEl.textContent = '解析文件中: ' + f.name;
+    try {
+      const resp = await authFetch('api/upload', {method: 'POST', body: fd});
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        statusEl.textContent = '上传失败: ' + (data.detail || data.error || f.name);
+        continue;
+      }
+      pendingAttachments.push(data);
+      renderAttachBar();
+      statusEl.textContent = '已就绪: ' + f.name;
+    } catch (e) {
+      statusEl.textContent = '上传异常: ' + e.message;
+    }
+  }
+  fileInput.value = '';
+});
+
+let curTimeline = null;
+
+function ensureTimeline() {
+  if (curTimeline) return curTimeline;
+  const turn = lastTurn();
+  const box = document.createElement('div');
+  box.className = 'think-box running open';
+  const head = document.createElement('div');
+  head.className = 'think-head';
+  head.innerHTML = '<div class="think-head-l"><span class="think-dot"></span><span class="think-status">正在思考…</span></div><div class="think-meta"><span class="think-timer">0.0s</span><span class="think-chev">▶</span></div>';
+  const body = document.createElement('div');
+  body.className = 'think-body';
+  head.addEventListener('click', () => box.classList.toggle('open'));
+  box.appendChild(head);
+  box.appendChild(body);
+  // 放在 AI 回复气泡之前
+  const aiBlock = turn.querySelector(':scope > .ai-block');
+  if (aiBlock) turn.insertBefore(box, aiBlock);
+  else turn.appendChild(box);
+
+  const statusSpan = head.querySelector('.think-status');
+  const timerSpan = head.querySelector('.think-timer');
+  const t0 = Date.now();
+  const timerId = setInterval(() => {
+    timerSpan.textContent = ((Date.now() - t0) / 1000).toFixed(1) + 's';
+  }, 150);
+
+  curTimeline = {
+    box, body, statusSpan, timerSpan, t0, timerId,
+    stepCount: 0, activeThoughtEl: null, pendingSteps: [],
+    appendThought(text) {
+      if (!this.activeThoughtEl) {
+        const el = document.createElement('div');
+        el.className = 'tl-thought';
+        this.body.appendChild(el);
+        this.activeThoughtEl = el;
+      }
+      this.activeThoughtEl.textContent += text;
+      this.statusSpan.textContent = '深度思考中…';
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    startStep(label, argsObj, toolName) {
+      this.activeThoughtEl = null;
+      this.stepCount += 1;
+      const item = document.createElement('div');
+      item.className = 'tl-step running';
+      const top = document.createElement('div');
+      top.className = 'tl-step-top';
+      const title = document.createElement('span');
+      title.className = 'tl-step-title';
+      title.textContent = label || '执行步骤';
+      const dur = document.createElement('span');
+      dur.className = 'tl-step-dur';
+      dur.textContent = '进行中…';
+      top.appendChild(title); top.appendChild(dur);
+      const sum = document.createElement('div');
+      sum.className = 'tl-step-sum';
+      item.appendChild(top); item.appendChild(sum);
+      if (argsObj && Object.keys(argsObj).length) {
+        const btn = document.createElement('button');
+        btn.className = 'tl-args-toggle';
+        btn.textContent = '查看参数';
+        const pre = document.createElement('pre');
+        pre.className = 'tl-args-pre';
+        pre.textContent = JSON.stringify(argsObj, null, 2);
+        btn.onclick = (e) => { e.stopPropagation(); const on = pre.classList.toggle('open'); btn.textContent = on ? '收起参数' : '查看参数'; };
+        item.appendChild(btn); item.appendChild(pre);
+      }
+      this.body.appendChild(item);
+      this.pendingSteps.push({ tool: toolName || '', item, dur, sum, t0: Date.now() });
+      this.statusSpan.textContent = label || '执行中…';
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    finishStep(ok, summary, elapsedMs, toolName) {
+      if (!this.pendingSteps.length) return;
+      let idx = toolName ? this.pendingSteps.findIndex(x => x.tool === toolName) : 0;
+      if (idx < 0) idx = 0;
+      const s = this.pendingSteps.splice(idx, 1)[0];
+      s.item.classList.remove('running');
+      s.item.classList.add(ok === false ? 'fail' : 'ok');
+      const ms = (elapsedMs !== undefined && elapsedMs !== null) ? elapsedMs : (Date.now() - s.t0);
+      s.dur.textContent = ms >= 1000 ? (ms / 1000).toFixed(1) + 's' : ms + 'ms';
+      if (summary) {
+        s.sum.textContent = (ok === false ? '✗ ' : '✓ ') + summary;
+        if (ok === false) s.sum.classList.add('fail');
+      }
+      this.body.scrollTop = this.body.scrollHeight;
+    },
+    finishAll() {
+      clearInterval(this.timerId);
+      const total = ((Date.now() - this.t0) / 1000).toFixed(1) + 's';
+      this.timerSpan.textContent = total;
+      this.box.classList.remove('running');
+      this.box.classList.add('done');
+      this.statusSpan.textContent = '思考与执行完成（共 ' + this.stepCount + ' 步）';
+      // 完成后自动折叠，保持主界面清爽（随时可点开回看）
+      this.box.classList.remove('open');
+    }
+  };
+  return curTimeline;
+}
+
+async function send() {
+  if (busy && curAbort) {
+    curAbort.abort();
+    return;
+  }
+  const text = input.value.trim();
+  if (!text || busy) return;
+  let c = activeConv();
+  if (!c) { newConv(); c = activeConv(); }
+  busy = true;
+  curAbort = new AbortController();
+  sendBtn.textContent = '停止';
+  sendBtn.style.background = '#e53935';
+  input.value = '';
+  statusEl.textContent = '处理中…';
+
+  // 标题：首条用户消息
+  if (c.title === '新对话') {
+    c.title = text.slice(0, 18) + (text.length > 18 ? '…' : '');
+    convTitle.textContent = c.title;
+    renderSidebar();
+  }
+
+  const sentAtts = pendingAttachments.slice();
+  const displayUserText = sentAtts.length ? (text + '\n' + sentAtts.map(a => '📎 ' + a.filename).join('  ')) : text;
+  pendingAttachments = []; renderAttachBar();
+  c.messages.push({ kind: 'user', text: displayUserText });
+  appendMsgEl(c.messages[c.messages.length - 1]);
+  curThinking = null; curTool = null; curAI = null; curPlanEl = null; curTimeline = null;
+
+  try {
+    const resp = await authFetch('api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({session_id: c.sid, message: text, mode, auto_approve_readonly: roAuto, attachments: sentAtts}),
+      signal: curAbort.signal,
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, {stream: true});
+      const events = buf.split('\n\n');
+      buf = events.pop();
+      for (const ev of events) {
+        const lines = ev.split('\n');
+        let eventName = '', data = '';
+        for (const ln of lines) {
+          if (ln.startsWith('event: ')) eventName = ln.slice(7);
+          if (ln.startsWith('data: ')) data = ln.slice(6);
+        }
+        if (!eventName) continue;
+        const payload = JSON.parse(data);
+        if (eventName === 'session') {
+          c.sid = payload.session_id;
+        } else if (eventName === 'plan') {
+          const turn = lastTurn();
+          // 跨轮复用计划：服务端标记 reused 且上一张卡片仍在文档中时，清空复用而非新建
+          if (payload.reused && curPlanEl && curPlanEl.isConnected) {
+            curPlanEl.innerHTML = '';
+          } else {
+            const inner = document.createElement('div');
+            inner.className = 'plan';
+            curPlanEl = inner;
+          }
+          const inner = curPlanEl;
+          const pt = document.createElement('div');
+          pt.className = 'pt';
+          pt.textContent = '任务计划';
+          inner.appendChild(pt);
+          payload.plan.steps.forEach((s, i) => {
+            const row = document.createElement('div');
+            row.className = 'pstep' + (i === 0 ? ' active' : '');
+            const num = document.createElement('span');
+            num.className = 'num';
+            num.textContent = i + 1;
+            const goal = document.createElement('span');
+            goal.textContent = s.goal || s;
+            row.appendChild(num); row.appendChild(goal);
+            inner.appendChild(row);
+          });
+          const bar = document.createElement('div');
+          bar.className = 'pbar';
+          const fill = document.createElement('div');
+          fill.className = 'fill';
+          bar.appendChild(fill);
+          inner.appendChild(bar);
+          turn.appendChild(inner);
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'plan_progress') {
+          const planEl = curPlanEl || chat.querySelector('.turn:last-child .plan');
+          if (planEl) {
+            planEl.querySelectorAll('.pstep').forEach((row, i) => {
+              row.classList.toggle('done', i < payload.step);
+              row.classList.toggle('active', i === payload.step - 1);
+            });
+            const fill = planEl.querySelector('.fill');
+            if (fill) fill.style.width = payload.progress + '%';
+          }
+        } else if (eventName === 'status') {
+          ensureTimeline().appendThought((payload.text || '') + '\n');
+          statusEl.textContent = '思考中…';
+        } else if (eventName === 'thinking') {
+          ensureTimeline().appendThought(payload.text || '');
+          statusEl.textContent = '深度思考中…';
+        } else if (eventName === 'tool_start') {
+          if (curAI) { curAI.m.text = ''; renderMarkdown(curAI.el, ''); }
+          ensureTimeline().startStep(payload.label || ('执行工具：' + payload.tool), payload.args, payload.tool);
+          statusEl.textContent = payload.label || ('执行工具: ' + payload.tool);
+        } else if (eventName === 'tool_end') {
+          const sum = payload.summary || (payload.preview || '').slice(0, 100);
+          ensureTimeline().finishStep(payload.ok !== false, sum, payload.elapsed_ms, payload.tool);
+        } else if (eventName === 'verify_start') {
+          ensureTimeline().startStep(payload.label || '核验数据充分性', null, '__verify__');
+          statusEl.textContent = '核验数据中…';
+        } else if (eventName === 'verify_end') {
+          ensureTimeline().finishStep(payload.ok !== false, payload.summary || '核验完成', payload.elapsed_ms, '__verify__');
+        } else if (eventName === 'confirm_request') {
+          const turn = lastTurn();
+          const box = document.createElement('div');
+          box.className = 'chartbox';
+          const st = document.createElement('div');
+          st.className = 'ctitle';
+          st.textContent = '⚠ 查询确认（' + payload.tool + '）：' + (payload.reason || '');
+          box.appendChild(st);
+          const pre = document.createElement('pre');
+          pre.style.cssText = 'margin:6px 0;padding:8px;background:rgba(0,0,0,.35);border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:180px;overflow:auto;';
+          const a = payload.args || {};
+          pre.textContent = a.sql || a.plan_json || JSON.stringify(a, null, 2);
+          box.appendChild(pre);
+          const btns = document.createElement('div');
+          btns.style.cssText = 'display:flex;gap:10px;margin:6px 0;';
+          const ok = document.createElement('button');
+          ok.textContent = '允许执行';
+          ok.style.cssText = 'padding:5px 16px;border:none;border-radius:6px;background:#4caf50;color:#fff;cursor:pointer;';
+          const no = document.createElement('button');
+          no.textContent = '拒绝';
+          no.style.cssText = 'padding:5px 16px;border:none;border-radius:6px;background:#e53935;color:#fff;cursor:pointer;';
+          btns.appendChild(ok); btns.appendChild(no);
+          box.appendChild(btns);
+          turn.appendChild(box);
+          chat.scrollTop = chat.scrollHeight;
+          const done = (approved) => {
+            ok.disabled = no.disabled = true;
+            ok.style.opacity = no.style.opacity = .5;
+            st.textContent = (approved ? '✓ 已允许' : '✗ 已拒绝') + '（' + payload.tool + '）';
+            authFetch('api/confirm', {method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({confirm_id: payload.confirm_id, approved})});
+          };
+          ok.addEventListener('click', () => done(true));
+          no.addEventListener('click', () => done(false));
+        } else if (eventName === 'reply_clear') {
+          if (curAI) { curAI.m.text = ''; renderMarkdown(curAI.el, ''); }
+        } else if (eventName === 'reply') {
+          if (!curAI) curAI = ensureAI();
+          curAI.m.text += payload.text;
+          renderMarkdown(curAI.el, curAI.m.text);
+          chat.scrollTop = chat.scrollHeight;
+          statusEl.textContent = '回复中…';
+        } else if (eventName === 'sources') {
+          const turn = lastTurn();
+          const box = document.createElement('div');
+          box.className = 'sources';
+          const st = document.createElement('div');
+          st.className = 'stitle';
+          st.textContent = '引用来源';
+          box.appendChild(st);
+          for (const s of payload.sources) {
+            const a = document.createElement('a');
+            a.href = s.url; a.target = '_blank';
+            const badge = document.createElement('span');
+            badge.className = 'badge ' + (s.verified ? 'ok' : 'bad');
+            badge.textContent = s.verified ? '已验证' : '未验证';
+            a.appendChild(badge);
+            a.appendChild(document.createTextNode((s.title || s.url).slice(0, 60)));
+            box.appendChild(a);
+          }
+          turn.appendChild(box);
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'trace' && !curTimeline) {
+          const turn = lastTurn();
+          const box = document.createElement('div');
+          box.className = 'trace';
+          const st = document.createElement('div');
+          st.className = 'ttitle';
+          st.textContent = '执行轨迹（每轮调用的工具与查阅的网页）';
+          box.appendChild(st);
+          for (const t of payload.trace) {
+            const item = document.createElement('div');
+            item.className = 'titem';
+            const head = document.createElement('div');
+            head.className = 'thead';
+            const tool = document.createElement('span');
+            tool.className = 'ttool';
+            tool.textContent = t.tool;
+            head.appendChild(tool);
+            head.appendChild(document.createTextNode('第' + t.round + '轮' + (t.query ? ' · ' + t.query : '')));
+            if (t.elapsed_ms !== undefined && t.elapsed_ms !== null) {
+              const dur = document.createElement('span');
+              dur.className = 'tdur';
+              dur.textContent = t.elapsed_ms >= 1000 ? (t.elapsed_ms / 1000).toFixed(1) + 's' : t.elapsed_ms + 'ms';
+              head.appendChild(dur);
+            }
+            item.appendChild(head);
+            for (const u of (t.urls || [])) {
+              const a = document.createElement('a');
+              a.href = u; a.target = '_blank'; a.textContent = u;
+              item.appendChild(a);
+            }
+            box.appendChild(item);
+          }
+          turn.appendChild(box);
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'kpi') {
+          const turn = lastTurn();
+          if (!curAI) curAI = ensureAI();
+          curAI.m.kpis = curAI.m.kpis || [];
+          curAI.m.kpis.push(payload);
+          appendChartBox(turn, Object.assign({}, payload, {_isKpi: true}));
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'chart') {
+          const turn = lastTurn();
+          if (!curAI) curAI = ensureAI();
+          curAI.m.charts = curAI.m.charts || [];
+          // 按 artifact_ref 去重（同时去重 DOM 的 .canvas-trigger/.chartbox 与内存 curAI.m.charts，防止切会话丢失或重复卡片）
+          if (payload.artifact_ref) {
+            const refStr = String(payload.artifact_ref);
+            turn.querySelectorAll(':scope > .canvas-trigger, :scope > .chartbox:not(.reportbox):not(.kpibox)').forEach(b => {
+              if (b.dataset.ref === refStr) b.remove();
+            });
+            const exIdx = curAI.m.charts.findIndex(x => x && String(x.artifact_ref || '') === refStr);
+            if (exIdx >= 0) curAI.m.charts[exIdx] = payload;
+            else curAI.m.charts.push(payload);
+          } else {
+            curAI.m.charts.push(payload);
+          }
+          appendChartBox(turn, payload);
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'report') {
+          const turn = lastTurn();
+          if (!curAI) curAI = ensureAI();
+          curAI.m.report = payload;
+          const idx = registerCanvasArtifact('report', payload, turn);
+          turn.appendChild(buildCanvasTriggerCard(idx, 'report', payload));
+          chat.scrollTop = chat.scrollHeight;
+        } else if (eventName === 'end') {
+          if (curTimeline) curTimeline.finishAll();
+          statusEl.textContent = '完成 · ' + payload.steps + ' 步';
+        }
+      }
+      saveConvs();
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      statusEl.textContent = '已停止生成';
+    } else {
+      if (!curAI) curAI = ensureAI();
+      curAI.m.text = '连接失败: ' + e.message;
+      renderMarkdown(curAI.el, curAI.m.text);
+    }
+  }
+  saveConvs();
+  if (curTimeline && curTimeline.box.classList.contains('running')) curTimeline.finishAll();
+  curAbort = null;
+  busy = false;
+  sendBtn.textContent = '发送';
+  sendBtn.style.background = '';
+  sendBtn.disabled = false;
+  input.focus();
+}
+
+// ---------- 图表渲染：Vega-Lite 优先，失败自动降级 ECharts ----------
+function renderECharts(el, payload) {
+  if (typeof echarts === 'undefined') { el.textContent = 'ECharts 未加载'; return; }
+  el._vegaView = null;
+  const prev = echarts.getInstanceByDom(el);
+  if (prev) prev.dispose();
+  const isDark = document.body.classList.contains('dark');
+  const txtColor = isDark ? '#b9bac6' : '#666';
+  const gridColor = isDark ? '#2a2b35' : '#eef0f5';
+  const chart = echarts.init(el);
+  if (typeof ResizeObserver !== 'undefined' && !el._ro) {
+    el._ro = new ResizeObserver(() => {
+      const inst = echarts.getInstanceByDom(el);
+      if (inst) inst.resize();
+    });
+    el._ro.observe(el);
+  }
+  if (payload.option && typeof payload.option === 'object' && payload.option.series) {
+    chart.setOption(payload.option);
+    return chart;
+  }
+  const cols = payload.columns || [];
+  const rows = payload.rows || [];
+  if (!rows.length) { chart.setOption({title: {text: '无数据', left: 'center', top: 'middle', textStyle: {color: txtColor}}}); return chart; }
+  const isNum = v => v !== null && v !== '' && !isNaN(Number(v));
+  const numIdx = [];
+  const dimIdx = [];
+  cols.forEach((c, i) => {
+    const sample = rows.slice(0, 5).map(r => r[i]).filter(v => v !== null && v !== '');
+    if (sample.length && sample.every(isNum)) numIdx.push(i); else dimIdx.push(i);
+  });
+  if (!numIdx.length) { chart.setOption({title: {text: '无数值列', left: 'center', top: 'middle', textStyle: {color: txtColor}}}); return chart; }
+  const labels = rows.map(r => dimIdx.map(i => r[i]).join(' '));
+  const isTime = dimIdx.some(i => /date|month|日期|时间|月份|周/.test(cols[i]));
+  const ctype = payload.chart_type || 'auto';
+  const hasNeg = rows.some(r => Number(r[numIdx[0]]) < 0);
+  // 显式指定 dual 或双指标量纲相差 >= 10 倍时启用双 Y 轴
+  let useDualY = (ctype === 'dual' && numIdx.length >= 2);
+  if (!useDualY && numIdx.length === 2 && ctype !== 'stacked' && ctype !== 'scatter') {
+    const m0 = Math.max(...rows.map(r => Math.abs(Number(r[numIdx[0]]) || 0)));
+    const m1 = Math.max(...rows.map(r => Math.abs(Number(r[numIdx[1]]) || 0)));
+    if (m0 > 0 && m1 > 0 && Math.max(m0 / m1, m1 / m0) >= 10) useDualY = true;
+  }
+  const showDataLabels = rows.length <= 12 && !useDualY && ! (ctype === 'stacked') && numIdx.length === 1;
+  const mkSeries = (type, stacked) => numIdx.map((i, si) => {
+    const stype = (useDualY && si === 1) ? 'line' : type;
+    return {
+      name: fmtCol(cols[i]), type: stype,
+      stack: stacked ? 'total' : undefined,
+      yAxisIndex: (useDualY && si === 1) ? 1 : 0,
+      data: rows.map(r => Number(r[i])),
+      smooth: stype === 'line',
+      symbolSize: stype === 'line' ? 7 : undefined,
+      label: showDataLabels ? {
+        show: true,
+        position: ctype === 'barh' ? 'right' : 'top',
+        color: txtColor,
+        fontSize: 11,
+        formatter: (p) => fmtCompactAxis(p.value),
+      } : undefined,
+      itemStyle: {borderRadius: stype === 'bar' ? (ctype === 'barh' ? [0, 4, 4, 0] : [4, 4, 0, 0]) : 0},
+      areaStyle: (stype === 'line' && !useDualY) ? {opacity: 0.14} : undefined,
+    };
+  });
+  const legend = numIdx.length > 1 ? {top: 4, data: numIdx.map(i => fmtCol(cols[i])), textStyle: {color: txtColor}} : undefined;
+  const axisTooltip = {
+    trigger: 'axis',
+    confine: true,
+    axisPointer: {type: useDualY ? 'cross' : 'shadow'},
+  };
+  const itemTooltip = {trigger: 'item', confine: true};
+  const pieSeries = {
+    type: 'pie', radius: ['36%', '66%'],
+    label: {color: txtColor, formatter: '{b}: {d}%'},
+    data: rows.map((r, i) => ({name: labels[i], value: Number(r[numIdx[0]])})),
+  };
+  const yAxisSingle = {
+    type: 'value',
+    axisLabel: {color: txtColor, formatter: fmtCompactAxis},
+    splitLine: {lineStyle: {color: gridColor}},
+  };
+  const yAxisCfg = useDualY ? [
+    Object.assign({name: fmtCol(cols[numIdx[0]]), nameTextStyle: {color: txtColor, fontSize: 11}}, yAxisSingle),
+    {type: 'value', name: fmtCol(cols[numIdx[1]]), nameTextStyle: {color: txtColor, fontSize: 11}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {show: false}},
+  ] : yAxisSingle;
+  const xAxisCfg = (rotate) => ({
+    type: 'category', data: labels,
+    axisLabel: {color: txtColor, rotate: rotate ? 28 : 0},
+    axisLine: {lineStyle: {color: gridColor}},
+  });
+  const gridCfg = {left: 16, right: useDualY ? 20 : 16, top: legend ? 44 : 24, bottom: 24, containLabel: true};
+
+  let option;
+  if (ctype === 'pie' && !hasNeg) {
+    option = {color: CHART_PALETTE, tooltip: itemTooltip, series: [pieSeries]};
+  } else if (ctype === 'scatter' && numIdx.length >= 2) {
+    option = {
+      color: CHART_PALETTE,
+      tooltip: {
+        trigger: 'item', confine: true,
+        formatter: (p) => `${p.data[2]}<br/>${fmtCol(cols[numIdx[0]])}: ${fmtNum(p.data[0])}<br/>${fmtCol(cols[numIdx[1]])}: ${fmtNum(p.data[1])}`,
+      },
+      xAxis: {type: 'value', name: fmtCol(cols[numIdx[0]]), nameTextStyle: {color: txtColor}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {lineStyle: {color: gridColor}}},
+      yAxis: {type: 'value', name: fmtCol(cols[numIdx[1]]), nameTextStyle: {color: txtColor}, axisLabel: {color: txtColor, formatter: fmtCompactAxis}, splitLine: {lineStyle: {color: gridColor}}},
+      series: [{type: 'scatter', symbolSize: 12, data: rows.map((r, i) => [Number(r[numIdx[0]]), Number(r[numIdx[1]]), labels[i]])}],
+      grid: gridCfg,
+    };
+  } else if (ctype === 'barh') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: yAxisSingle,
+      yAxis: {type: 'category', inverse: true, data: labels, axisLabel: {color: txtColor}, axisLine: {lineStyle: {color: gridColor}}},
+      series: mkSeries('bar', false),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'stacked') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisSingle,
+      series: mkSeries('bar', true),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'dual') {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisCfg,
+      series: mkSeries('bar', false),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'line' || (ctype === 'auto' && isTime)) {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 8)), yAxis: yAxisCfg,
+      series: mkSeries('line', false),
+      grid: gridCfg,
+    };
+  } else if (ctype === 'auto' && dimIdx.length === 1 && rows.length <= 8 && numIdx.length === 1 && !hasNeg) {
+    option = {color: CHART_PALETTE, tooltip: itemTooltip, series: [pieSeries]};
+  } else {
+    option = {
+      color: CHART_PALETTE, tooltip: axisTooltip, legend,
+      xAxis: xAxisCfg(labels.some(l => l.length > 6)), yAxis: yAxisCfg,
+      series: mkSeries('bar', false),
+      grid: gridCfg,
+    };
+  }
+  chart.setOption(option);
+  // 交互式图表点击下钻：点击柱子/扇区/折线点自动发起上下文下钻追问
+  chart.off('click');
+  chart.on('click', function (params) {
+    const label = String((params && params.name) || '').trim();
+    if (!label || typeof busy === 'undefined' || busy) return;
+    const drillQ = '下钻分析「' + label + '」的详细数据与构成明细';
+    if (typeof input !== 'undefined' && input && typeof send === 'function') {
+      input.value = drillQ;
+      send();
+    }
+  });
+  return chart;
+}
+
+function renderChart(el, payload, box) {
+  if (payload.vega_spec && typeof payload.vega_spec === 'object' && !payload._forceEcharts && !payload._vegaFailed) {
+    if (typeof vegaEmbed !== 'undefined') {
+      const spec = JSON.parse(JSON.stringify(payload.vega_spec));
+      if (!spec.width && !spec.facet && !spec.concat && !spec.hconcat && !spec.vconcat) {
+        spec.width = 'container';
+      }
+      if (document.body.classList.contains('dark')) {
+        spec.background = 'transparent';
+        spec.config = Object.assign({}, spec.config || {}, {
+          axis: Object.assign({}, (spec.config || {}).axis || {}, {labelColor: '#b9bac6', titleColor: '#b9bac6', gridColor: '#2a2b35'}),
+          legend: Object.assign({}, (spec.config || {}).legend || {}, {labelColor: '#b9bac6', titleColor: '#b9bac6'}),
+        });
+      }
+      vegaEmbed(el, spec, {actions: false, renderer: 'svg', tooltip: {theme: document.body.classList.contains('dark') ? 'dark' : 'light'}}).then(function (res) {
+        el._vegaView = res.view;
+      }).catch(function () {
+        payload._vegaFailed = true;
+        el.innerHTML = '';
+        renderECharts(el, payload);
+        if (box) addChartActions(box, el, payload);
+      });
+      return;
+    }
+  }
+  return renderECharts(el, payload);
+}
+
+// ---------- 图表操作（下载PNG/导出CSV/图型切换） ----------
+function addChartActions(box, chartEl, payload) {
+  const head = box.querySelector('.chead') || box;
+  let btns = head.querySelector('.cbtns');
+  if (btns) btns.remove();
+  btns = document.createElement('div');
+  btns.className = 'cbtns';
+
+  const dl = document.createElement('button');
+  dl.className = 'cbtn'; dl.textContent = '下载PNG';
+  dl.onclick = async function () {
+    const a = document.createElement('a');
+    if (chartEl._vegaView) {
+      a.href = await chartEl._vegaView.toImageURL('png', 2);
+    } else {
+      const inst = echarts.getInstanceByDom(chartEl);
+      if (!inst) return;
+      a.href = inst.getDataURL({type: 'png', pixelRatio: 2, backgroundColor: document.body.classList.contains('dark') ? '#1d1e24' : '#fff'});
+    }
+    a.download = 'chart.png'; a.click();
+  };
+  btns.appendChild(dl);
+
+  const csvBtn = document.createElement('button');
+  csvBtn.className = 'cbtn'; csvBtn.textContent = '导出CSV';
+  csvBtn.onclick = () => downloadCsv(payload);
+  btns.appendChild(csvBtn);
+
+  const hint = document.createElement('span');
+  hint.style.cssText = 'font-size:11px;color:var(--text-dim);margin-left:6px;user-select:none;';
+  hint.textContent = '点击图元可下钻';
+  btns.appendChild(hint);
+
+  head.appendChild(btns);
+}
+
+// ---------- 模式与事件绑定 ----------
+function syncModeBtns() {
+  document.querySelectorAll('.mode-btn[data-mode]').forEach(b =>
+    b.classList.toggle('active', b.dataset.mode === mode));
+}
+syncModeBtns();
+document.querySelectorAll('.mode-btn[data-mode]').forEach(b =>
+  b.addEventListener('click', () => {
+    mode = b.dataset.mode;
+    localStorage.setItem('agent_mode', mode);
+    syncModeBtns();
+  }));
+
+document.getElementById('newchat').addEventListener('click', () => {
+  if (busy) return;
+  newConv();
+  statusEl.textContent = '就绪';
+});
+
+sendBtn.addEventListener('click', send);
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+});
+
+// ---------- 服务端会话恢复 ----------
+async function restoreFromServer() {
+  try {
+    const resp = await authFetch('api/conversations');
+    const data = await resp.json();
+    convs = data.conversations.map(c => ({
+      id: 's_' + c.session_id,
+      sid: c.session_id,
+      title: c.title,
+      created: c.created_at * 1000,
+      messages: [],
+      loaded: false,
+    }));
+  } catch (e) {
+    convs = [];
+  }
+  if (!convs.length) newConv();
+  else {
+    activeId = convs[0].id;
+    renderSidebar();
+    renderChat();
+  }
+}
+
+async function loadConvMessages(conv) {
+  if (conv.loaded) return;
+  try {
+    const resp = await authFetch('api/conversations/' + conv.sid + '/messages');
+    if (!resp.ok) { conv.loaded = true; return; }
+    const data = await resp.json();
+    conv.messages = data.messages.map(m => {
+      if (m.role === 'user') return { kind: 'user', text: m.content };
+      const content = m.content || '';
+      const text = content.split('<!--THINK:')[0].split('<!--CHART:')[0].split('<!--KPI:')[0].split('<!--REPORT:')[0].trim();
+      let thinkLog = null;
+      const tm = /<!--THINK:(.*?)-->/s.exec(content);
+      if (tm) { try { thinkLog = JSON.parse(tm[1]); } catch (e) {} }
+      const kpis = [];
+      const kre = /<!--KPI:(.*?)-->/gs;
+      let km;
+      while ((km = kre.exec(content))) {
+        try { kpis.push(JSON.parse(km[1])); } catch (e) {}
+      }
+      const charts = [];
+      const re = /<!--CHART:(.*?)-->/gs;
+      let mm;
+      while ((mm = re.exec(content))) {
+        try { charts.push(JSON.parse(mm[1])); } catch (e) {}
+      }
+      let report = null;
+      const rm = /<!--REPORT:(.*?)-->/s.exec(content);
+      if (rm) { try { report = JSON.parse(rm[1]); } catch (e) {} }
+      return { kind: 'ai', text, thinkLog, kpis, charts, report };
+    });
+    conv.loaded = true;
+  } catch (e) {
+    conv.loaded = true;
+  }
+}
+
+// 切换会话时按需加载历史（覆盖原点击处理中的渲染）
+const _origRenderChat = renderChat;
+renderChat = async function() {
+  const c = activeConv();
+  const targetId = c ? c.id : null;
+  if (c && !c.loaded) await loadConvMessages(c);
+  if (targetId && targetId !== activeId) return;
+  _origRenderChat();
+};
+
+
+function _escSem(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+  });
+}
+
+function _renderSemanticStatus(st) {
+  if (!st) return;
+  var ver = st.version || '1.0.0';
+  var badge = document.getElementById('semanticVerBadge');
+  var dot = document.getElementById('semanticDot');
+  if (badge) badge.textContent = 'v' + ver;
+  if (dot) dot.style.display = (st.pending_count || 0) > 0 ? 'inline-block' : 'none';
+  var verEl = document.getElementById('semVerVal');
+  var modeEl = document.getElementById('semModeVal');
+  var snapEl = document.getElementById('semSnapVal');
+  if (verEl) verEl.textContent = 'v' + ver;
+  if (modeEl) modeEl.textContent = st.sync_mode === 'api' ? 'API 元数据接口' : 'DB 只读连接 (information_schema)';
+  if (snapEl) snapEl.textContent = st.snapshot_updated_at ? st.snapshot_updated_at.replace('T', ' ') : '尚未建立快照';
+
+  var propCount = document.getElementById('semPropCount');
+  var propList = document.getElementById('semPropList');
+  var props = Array.isArray(st.pending_proposals) ? st.pending_proposals : [];
+  if (propCount) propCount.textContent = props.length + ' 份';
+  if (propList) {
+    if (!props.length) {
+      propList.innerHTML = '<div class="sem-empty">暂无待审提案</div>';
+    } else {
+      propList.innerHTML = props.map(function (p) {
+        var sm = p.summary || {};
+        var pills = [
+          '新增表 ' + (sm.new_tables || 0),
+          '新增列 ' + (sm.new_columns || 0),
+          '删除列 ' + (sm.dropped_columns || 0),
+          '类型变更 ' + (sm.type_changes || 0),
+        ].map(function (t) { return '<span class="sem-pill">' + _escSem(t) + '</span>'; }).join('');
+        var cands = (p.candidates || []).slice(0, 6).map(_escSem).join('、');
+        return '<div class="sem-item"><div><b>' + _escSem(p.filename) + '</b> <span style="color:var(--text-dim);">' + _escSem((p.generated_at || '').replace('T', ' ').slice(0, 19)) + '</span></div>' +
+          '<div style="margin-top:4px;">' + pills + '</div>' +
+          (cands ? '<div style="margin-top:4px;color:var(--text-sub);">候选字段：' + cands + '</div>' : '') + '</div>';
+      }).join('');
+    }
+  }
+
+  var auditList = document.getElementById('semAuditList');
+  var logs = Array.isArray(st.audit_log) ? st.audit_log : [];
+  if (auditList) {
+    if (!logs.length) {
+      auditList.innerHTML = '<div class="sem-empty">暂无历史变更记录</div>';
+    } else {
+      auditList.innerHTML = logs.map(function (it) {
+        return '<div class="sem-item"><span style="color:var(--text-dim);margin-right:8px;">' + _escSem((it.timestamp || '').replace('T', ' ').slice(0, 19)) + '</span><span>' + _escSem(it.detail) + '</span></div>';
+      }).join('');
+    }
+  }
+}
+
+function loadSemanticStatus() {
+  return authFetch('api/semantic/status').then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (st) {
+    if (st) _renderSemanticStatus(st);
+    return st;
+  }).catch(function () { return null; });
+}
+
+(function bindSemanticModal() {
+  var btn = document.getElementById('semanticBtn');
+  var modal = document.getElementById('semanticModal');
+  var closeBtn = document.getElementById('semanticCloseBtn');
+  var syncBtn = document.getElementById('semSyncBtn');
+  var syncMsg = document.getElementById('semSyncMsg');
+  if (btn && modal) {
+    btn.addEventListener('click', function () {
+      modal.classList.add('open');
+      if (syncMsg) syncMsg.textContent = '';
+      loadSemanticStatus();
+    });
+  }
+  if (closeBtn && modal) {
+    closeBtn.addEventListener('click', function () { modal.classList.remove('open'); });
+    modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.remove('open'); });
+  }
+  if (syncBtn) {
+    syncBtn.addEventListener('click', function () {
+      syncBtn.disabled = true;
+      if (syncMsg) syncMsg.textContent = '正在通过 API 检测库表变更...';
+      authFetch('api/semantic/sync', { method: 'POST' }).then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+      }).then(function (res) {
+        var d = res.d || {};
+        if (d.semantic_status) _renderSemanticStatus(d.semantic_status);
+        if (syncMsg) {
+          syncMsg.textContent = d.ok ? (d.message || '检测完成') : ('检测失败：' + (d.error || d.detail || '未知错误'));
+        }
+      }).catch(function (err) {
+        if (syncMsg) syncMsg.textContent = '请求失败：' + (err && err.message ? err.message : err);
+      }).finally(function () {
+        syncBtn.disabled = false;
+      });
+    });
+  }
+})();
+
+
+(function bindSettingsTabsAndApiTester() {
+  var tabs = document.querySelectorAll('.sem-tab[data-sem-tab]');
+  var panes = document.querySelectorAll('.sem-pane[data-sem-pane]');
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () {
+      var target = t.getAttribute('data-sem-tab');
+      tabs.forEach(function (x) { x.classList.toggle('active', x === t); });
+      panes.forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-sem-pane') === target); });
+    });
+  });
+
+  var methodEl = document.getElementById('apiMethod');
+  var pathEl = document.getElementById('apiPath');
+  var bodyEl = document.getElementById('apiBody');
+  var sendBtn = document.getElementById('apiSendBtn');
+  var curlBtn = document.getElementById('apiCurlBtn');
+  var metaEl = document.getElementById('apiRespMeta');
+  var preEl = document.getElementById('apiRespPre');
+
+  document.querySelectorAll('#apiPresets .api-chip').forEach(function (chip) {
+    chip.addEventListener('click', function () {
+      if (methodEl) methodEl.value = chip.getAttribute('data-method') || 'GET';
+      if (pathEl) pathEl.value = chip.getAttribute('data-path') || 'healthz';
+      if (bodyEl) bodyEl.value = chip.getAttribute('data-body') || '';
+    });
+  });
+
+  function _normalizeLocalPath(raw) {
+    var s = String(raw || '').trim().replace(/^\/+/, '');
+    if (!s || /^https?:\/\//i.test(s) || s.indexOf('..') !== -1) return null;
+    if (s !== 'healthz' && s.indexOf('api/') !== 0) return null;
+    return s;
+  }
+
+  if (curlBtn) {
+    curlBtn.addEventListener('click', function () {
+      var m = (methodEl && methodEl.value) || 'GET';
+      var lp = _normalizeLocalPath(pathEl && pathEl.value);
+      if (!lp) { if (metaEl) metaEl.textContent = '仅允许本服务 healthz 或 api/* 路径'; return; }
+      var url = window.location.origin + '/' + lp;
+      var cmd = 'curl -X ' + m + ' "' + url + '"';
+      if (authToken) cmd += ' -H "Authorization: Bearer ' + authToken + '"';
+      if (m === 'POST') {
+        var b = (bodyEl && bodyEl.value.trim()) || '{}';
+        cmd += " -H 'Content-Type: application/json' -d '" + b.replace(/'/g, "'\\''") + "'";
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cmd).then(function () {
+          if (metaEl) metaEl.textContent = '已复制 cURL 到剪贴板';
+        }).catch(function () { if (preEl) preEl.textContent = cmd; });
+      } else {
+        if (preEl) preEl.textContent = cmd;
+      }
+    });
+  }
+
+  if (sendBtn) {
+    sendBtn.addEventListener('click', function () {
+      var m = (methodEl && methodEl.value) || 'GET';
+      var lp = _normalizeLocalPath(pathEl && pathEl.value);
+      if (!lp) {
+        if (metaEl) metaEl.textContent = '路径校验失败';
+        if (preEl) preEl.textContent = '为安全起见，仅允许调用本服务的 healthz 或 api/* 接口。';
+        return;
+      }
+      var opts = { method: m, headers: {} };
+      if (m === 'POST') {
+        var rawBody = (bodyEl && bodyEl.value.trim()) || '{}';
+        try { JSON.parse(rawBody); } catch (e) {
+          if (metaEl) metaEl.textContent = 'JSON 格式错误';
+          if (preEl) preEl.textContent = String(e);
+          return;
+        }
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = rawBody;
+      }
+      sendBtn.disabled = true;
+      var t0 = performance.now();
+      if (metaEl) metaEl.textContent = '请求中...';
+      authFetch(lp, opts).then(function (r) {
+        var ms = Math.round(performance.now() - t0);
+        return r.text().then(function (txt) {
+          var formatted = txt;
+          try { formatted = JSON.stringify(JSON.parse(txt), null, 2); } catch (e) {}
+          if (metaEl) metaEl.textContent = 'HTTP ' + r.status + ' · ' + ms + ' ms';
+          if (preEl) preEl.textContent = formatted || '(空响应)';
+        });
+      }).catch(function (err) {
+        if (metaEl) metaEl.textContent = '请求异常';
+        if (preEl) preEl.textContent = String(err && err.message ? err.message : err);
+      }).finally(function () {
+        sendBtn.disabled = false;
+      });
+    });
+  }
+})();
+
+
+var _PUBLIC_CFG_KEYS = [
+  'DEEPSEEK_BASE_URL', 'LLM_MODEL', 'LLM_TEMPERATURE', 'MAX_STEPS',
+  'DATASVC_URL', 'SCHEMA_SYNC_MODE', 'METADATA_API_URL',
+  'SCHEMA_SYNC_INTERVAL_HOURS', 'DATA_ANCHOR_DATE', 'LANGSMITH_TRACING'
+];
+var _SECRET_CFG_KEYS = [
+  'DEEPSEEK_API_KEY', 'METADATA_API_TOKEN', 'TAVILY_API_KEY', 'SERPER_API_KEY', 'LANGSMITH_API_KEY'
+];
+
+function loadRuntimeSettings() {
+  return authFetch('api/settings').then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (st) {
+    if (!st) return;
+    var editable = st.editable !== false;
+    var banner = document.getElementById('cfgReadonlyBanner');
+    var saveBtn = document.getElementById('cfgSaveBtn');
+    if (banner) banner.style.display = editable ? 'none' : 'block';
+    if (saveBtn) saveBtn.style.display = editable ? 'inline-block' : 'none';
+    _PUBLIC_CFG_KEYS.forEach(function (k) {
+      var el = document.getElementById('cfg_' + k);
+      if (el) { el.value = st[k] != null ? String(st[k]) : ''; el.disabled = !editable; }
+    });
+    _SECRET_CFG_KEYS.forEach(function (k) {
+      var el = document.getElementById('cfg_' + k);
+      var hint = document.getElementById('cfg_' + k + '_hint');
+      if (el) { el.value = ''; el.disabled = !editable; }
+      if (hint) hint.textContent = st[k + '_configured'] ? ('已配置 ' + (st[k + '_masked'] || '****')) : '未配置';
+    });
+    var cdesc = document.getElementById('cacheCountDesc');
+    if (cdesc) cdesc.textContent = '当前已缓存 ' + (st.plan_cache_size || 0) + ' 条查询计划；调整语义层或调试 Prompt 后可立即清空';
+  }).catch(function () {});
+}
+
+(function bindRuntimeSettingsActions() {
+  var semBtn = document.getElementById('semanticBtn');
+  if (semBtn) semBtn.addEventListener('click', function () { loadRuntimeSettings(); });
+
+  var saveBtn = document.getElementById('cfgSaveBtn');
+  var saveMsg = document.getElementById('cfgSaveMsg');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', function () {
+      var patch = {};
+      _PUBLIC_CFG_KEYS.forEach(function (k) {
+        var el = document.getElementById('cfg_' + k);
+        if (el) patch[k] = el.value;
+      });
+      _SECRET_CFG_KEYS.forEach(function (k) {
+        var el = document.getElementById('cfg_' + k);
+        if (el && el.value.trim()) patch[k] = el.value.trim();
+      });
+      saveBtn.disabled = true;
+      if (saveMsg) saveMsg.textContent = '正在保存并同步...';
+      authFetch('api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      }).then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+      }).then(function (res) {
+        if (res.ok && res.d && res.d.ok) {
+          if (saveMsg) saveMsg.textContent = '已保存并热生效（更新 ' + (res.d.updated || []).length + ' 项）';
+          loadRuntimeSettings();
+          loadSemanticStatus();
+        } else {
+          if (saveMsg) saveMsg.textContent = '保存失败：' + ((res.d && (res.d.detail || res.d.error)) || '未知错误');
+        }
+      }).catch(function (err) {
+        if (saveMsg) saveMsg.textContent = '请求失败：' + err;
+      }).finally(function () {
+        saveBtn.disabled = false;
+      });
+    });
+  }
+
+  var usageRefreshBtn = document.getElementById('usageRefreshBtn');
+  async function loadUsageAndHealth() {
+    var activeEl = document.getElementById('usageActiveVal');
+    var totalEl = document.getElementById('usageTotalVal');
+    var avgEl = document.getElementById('usageAvgMsVal');
+    var listEl = document.getElementById('usageByUserList');
+    if (!activeEl || !listEl) return;
+    try {
+      var hdrs = authHeaders();
+      var hz = await fetch('/healthz', { headers: hdrs }).then(function (r) { return r.json(); });
+      if (hz && typeof hz.active_chats !== 'undefined') {
+        activeEl.textContent = hz.active_chats + ' / ' + (hz.max_concurrent_chats || 8);
+      }
+      var usResp = await fetch('/api/usage/summary?days=7', { headers: hdrs });
+      if (usResp.status === 403) {
+        totalEl.textContent = '仅管理员可见';
+        avgEl.textContent = '-';
+        listEl.innerHTML = '<div class="sem-empty">当前账号为普通用户，团队汇总仅管理员可查看</div>';
+        return;
+      }
+      var us = await usResp.json();
+      var ov = (us && us.overall) || {};
+      totalEl.textContent = String(ov.total || 0);
+      avgEl.textContent = ov.avg_ms ? (Math.round(ov.avg_ms) + ' ms') : '-';
+      var tokEl = document.getElementById('usageTokensVal');
+      if (tokEl) tokEl.textContent = ov.total_tokens ? Number(ov.total_tokens).toLocaleString() : '0';
+      var rows = (us && us.by_user) || [];
+      if (!rows.length) {
+        listEl.innerHTML = '<div class="sem-empty">近 7 天暂无对话审计记录</div>';
+      } else {
+        listEl.innerHTML = '';
+        rows.forEach(function (item) {
+          var div = document.createElement('div');
+          div.className = 'chk-row';
+          var left = document.createElement('span');
+          left.textContent = (item.owner || 'dev') + ' · ' + (item.requests || 0) + ' 次提问';
+          var right = document.createElement('span');
+          right.style.color = 'var(--text-dim)';
+          right.textContent = '均耗时 ' + Math.round(item.avg_ms || 0) + ' ms · ' + Number(item.total_tokens || 0).toLocaleString() + ' tok';
+          div.appendChild(left);
+          div.appendChild(right);
+          listEl.appendChild(div);
+        });
+      }
+      var skillEl = document.getElementById('usageBySkillList');
+      if (skillEl) {
+        var skRows = (us && us.skills) || [];
+        if (!skRows.length) {
+          skillEl.innerHTML = '<div class="sem-empty">近 7 天暂无技能调用记录</div>';
+        } else {
+          skillEl.innerHTML = '';
+          skRows.forEach(function (sk) {
+            var div = document.createElement('div');
+            div.className = 'chk-row';
+            var left = document.createElement('span');
+            left.textContent = (sk.skill || '') + ' / ' + (sk.func || '');
+            var right = document.createElement('span');
+            right.style.color = 'var(--text-dim)';
+            right.textContent = (sk.calls || 0) + ' 次 · 成功率 ' + (sk.success_rate || 0) + '%';
+            div.appendChild(left);
+            div.appendChild(right);
+            skillEl.appendChild(div);
+          });
+        }
+      }
+      var fbEl = document.getElementById('usageFeedbackList');
+      if (fbEl) {
+        try {
+          var fbResp = await fetch('/api/feedback/recent?limit=10', { headers: hdrs });
+          if (fbResp.ok) {
+            var fbData = await fbResp.json();
+            var fbItems = (fbData && fbData.items) || [];
+            if (!fbItems.length) {
+              fbEl.innerHTML = '<div class="sem-empty">暂无用户反馈记录</div>';
+            } else {
+              fbEl.innerHTML = '';
+              fbItems.forEach(function (fb) {
+                var div = document.createElement('div');
+                div.className = 'chk-row';
+                var left = document.createElement('span');
+                var icon = fb.rating === 1 ? '👍 ' : '👎 ';
+                left.textContent = icon + String(fb.question || fb.answer_preview || '').slice(0, 42);
+                var right = document.createElement('span');
+                right.style.color = 'var(--text-dim)';
+                right.textContent = (fb.comment ? ('备注: ' + String(fb.comment).slice(0, 24)) : (fb.owner || 'dev'));
+                div.appendChild(left);
+                div.appendChild(right);
+                fbEl.appendChild(div);
+              });
+            }
+          }
+        } catch (e2) {}
+      }
+    } catch (e) {
+      listEl.innerHTML = '<div class="sem-empty">加载失败：' + String((e && e.message) || e) + '</div>';
+    }
+  }
+  if (usageRefreshBtn) usageRefreshBtn.addEventListener('click', loadUsageAndHealth);
+  var fbExportBtn = document.getElementById('feedbackExportBtn');
+  if (fbExportBtn) {
+    fbExportBtn.addEventListener('click', async function () {
+      try {
+        var r = await fetch('/api/feedback/export-evals?limit=50', { headers: authHeaders() });
+        if (!r.ok) { alert('仅管理员可导出负反馈评测集'); return; }
+        var d = await r.json();
+        var blob = new Blob([JSON.stringify(d.cases || [], null, 2)], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'feedback_eval_cases.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch (e) {}
+    });
+  }
+
+  var clearBtn = document.getElementById('clearCacheBtn');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', function () {
+      clearBtn.disabled = true;
+      authFetch('api/settings/clear-cache', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
+        var cdesc = document.getElementById('cacheCountDesc');
+        if (cdesc) cdesc.textContent = '已清空 ' + (d.cleared || 0) + ' 条缓存，当前缓存 0 条';
+      }).catch(function () {}).finally(function () { clearBtn.disabled = false; });
+    });
+  }
+
+  var healthBtn = document.getElementById('healthRunBtn');
+  var healthMsg = document.getElementById('healthSummaryMsg');
+  var healthList = document.getElementById('healthCheckList');
+  if (healthBtn) {
+    healthBtn.addEventListener('click', function () {
+      healthBtn.disabled = true;
+      if (healthMsg) healthMsg.textContent = '正在并行检测各服务连通性...';
+      authFetch('api/settings/test', { method: 'POST' }).then(function (r) { return r.json(); }).then(function (d) {
+        var checks = (d && d.checks) || {};
+        var labels = [
+          ['agent_db', 'Agent 状态库（MySQL）'],
+          ['datasvc', '数据服务（datasvc）'],
+          ['llm', '大模型推理接口（LLM）'],
+          ['metadata_api', '企业元数据 API'],
+        ];
+        if (healthList) {
+          healthList.innerHTML = labels.map(function (pair) {
+            var it = checks[pair[0]] || { ok: false, latency_ms: 0, detail: '无数据' };
+            var cls = it.ok ? 'chk-ok' : 'chk-err';
+            var lat = it.latency_ms ? (' · ' + it.latency_ms + ' ms') : '';
+            return '<div class="chk-row"><span><span class="chk-dot ' + cls + '"></span>' + _escSem(pair[1]) + '</span>' +
+              '<span style="color:var(--text-sub);text-align:right;">' + _escSem(it.detail || '') + _escSem(lat) + '</span></div>';
+          }).join('');
+        }
+        if (healthMsg) healthMsg.textContent = d.ok ? '全链路体检通过' : '部分节点异常，请查看下方详情';
+      }).catch(function (err) {
+        if (healthMsg) healthMsg.textContent = '体检请求失败：' + err;
+      }).finally(function () { healthBtn.disabled = false; });
+    });
+  }
+})();
+
+// ---------- 初始化 ----------
+function startApp() {
+  if (startApp._done) return;
+  startApp._done = true;
+  authFetch('api/semantic/labels').then(r => r.ok ? r.json() : null).then(d => {
+    if (d && d.labels) Object.assign(COL_LABELS, d.labels);
+    if (d && Array.isArray(d.starters) && d.starters.length) {
+      DYNAMIC_STARTERS = d.starters;
+      const c = activeConv();
+      if (!c || !c.messages.length) renderChat();
+    }
+  }).catch(() => {});
+  loadSemanticStatus();
+  restoreFromServer();
+}
+applyTheme((function () { try { return localStorage.getItem('ap_theme') || 'light'; } catch (e) { return 'light'; } })());
+(function checkLogin() {
+  if (!authToken) { loginOverlay.style.display = 'flex'; return; }
+  authFetch('api/conversations').then(function (resp) {
+    if (resp.status === 401) { loginOverlay.style.display = 'flex'; return; }
+    startApp();
+  }).catch(function () { startApp(); });
+})();
+</script>
+</body>
+</html>

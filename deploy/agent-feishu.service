@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent Pipeline Feishu Bot (feishu_ws)
+After=network.target agent-datasvc.service agent-server.service
+Wants=agent-datasvc.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-pipeline-2
+EnvironmentFile=/opt/agent-pipeline-2/.env
+ExecStart=/opt/agent-pipeline-2/.venv/bin/python feishu_ws.py
+Restart=always
+RestartSec=5
+MemoryMax=800M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

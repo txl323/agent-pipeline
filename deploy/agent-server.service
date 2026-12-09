@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Pipeline Web Gateway (server:8006)
+After=network.target mysql.service agent-datasvc.service
+Wants=agent-datasvc.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-pipeline-2
+EnvironmentFile=/opt/agent-pipeline-2/.env
+# 4C4G 单机保持单进程异步 Uvicorn，避免多 worker 内存翻倍与进程内锁失效
+ExecStart=/opt/agent-pipeline-2/.venv/bin/python server.py
+Restart=always
+RestartSec=3
+MemoryMax=1400M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
